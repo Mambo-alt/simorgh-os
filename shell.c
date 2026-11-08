@@ -1,6 +1,9 @@
 #include "shell.h"
 #include "screen.h"
 #include "fs.h"
+#include "pci.h"
+#include "rtl8139.h"
+#include "net.h"
 
 static inline void outb(unsigned short port, unsigned char val) {
     asm volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -445,6 +448,13 @@ void shell_execute(char *line) {
         print("  mv <src> <dst>  - rename, or move into a directory\n");
         print("  cp <src> <dst>  - copy a file\n");
         print("  fstest          - run filesystem self-test\n");
+        print("  pci             - list PCI devices\n");
+        print("  net             - show network card info\n");
+        print("  nettest         - ARP test to the QEMU gateway\n");
+        print("  get ping <ip|site> - ping an IP or website (get ping google.com)\n");
+        print("  get ip <site>   - find the IP address of a website\n");
+        print("  get dhcp        - get an IP address from the network (DHCP)\n");
+        print("  get config      - show IP, gateway, DNS and MAC\n");
         print("  format yes      - erase and reset the filesystem\n");
         print("  reboot          - restart the system\n");
         print("\nKey bindings:\n");
@@ -464,7 +474,7 @@ void shell_execute(char *line) {
     if (str_eq(line, "info")) {
         print("Simorgh OS\n");
 	print("Release: stability update\n");
-        print("Version 0.4.1\n");
+        print("Version 0.5.5\n");
         print("Architecture: x86\n");
         print("Kernel: Simorgh Kernel\n");
         print("Filesystem: SimorghFS\n");
@@ -623,6 +633,30 @@ if (r != FS_OK && r != FS_ERR_EXISTS) {
                 print_fs_error(r);
             }
         }
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "get") || starts_with(line, "get ")) {
+        net_cmd_get(line + 3);
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "pci")) {
+        pci_list();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "net")) {
+        rtl8139_print_info();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "nettest")) {
+        rtl8139_arp_test();
         shell_prompt();
         return;
     }

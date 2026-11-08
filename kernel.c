@@ -2,17 +2,29 @@
 #include "idt.h"
 #include "keyboard.h"
 #include "shell.h"
+#include "timer.h"
+#include "pci.h"
+#include "rtl8139.h"
+#include "net.h"
 
 void kernel_main(void) {
     clear_screen();
-    print("Welcome to the Simorgh 0.4.1!\n");
+    print("Welcome to the Simorgh 0.5.5!\n");
 
     keyboard_init();
     idt_init();
 
+    timer_init();
+    pci_scan();
+    if (rtl8139_init() == 0) {
+        print("Network: RTL8139 ready\n");
+        net_init();
+    } else {
+        print("Network: no card found\n");
+    }
+
     shell_init();
 
-    print("Ready\n");
 
     while (1) {
         key_event_t ev;

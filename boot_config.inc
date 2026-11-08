@@ -1,1 +1,1 @@
-KERNEL_SECTORS equ 64
+KERNEL_SECTORS   equ 124        ; 124 * 512 = 62KB

@@ -8,7 +8,7 @@ NASM    := nasm
 CFLAGS  := -m32 -ffreestanding -fno-pie -fno-stack-protector -Wall -Wextra
 LDFLAGS := -T linker.ld
 
-KERNEL_SECTORS ?= 64
+KERNEL_SECTORS ?= 124
 SECTOR_SIZE    := 512
 KERNEL_MAX     = $(shell echo $$(( $(KERNEL_SECTORS) * $(SECTOR_SIZE) )))
 IMAGE_SIZE     := 5M
@@ -18,6 +18,11 @@ C_SOURCES := \
 	idt.c \
 	keyboard.c \
 	disk.c \
+	fmt.c \
+	pci.c \
+	timer.c \
+	rtl8139.c \
+	net.c \
 	fs.c \
 	shell.c \
 	kernel.c
@@ -42,6 +47,11 @@ KERNEL_OBJECTS := \
 	keyboard.o \
 	isr_kb.o \
 	disk.o \
+	fmt.o \
+	pci.o \
+	timer.o \
+	rtl8139.o \
+	net.o \
 	fs.o \
 	shell.o
 
@@ -94,7 +104,7 @@ os-image.bin: boot.bin kernel.bin check
 	truncate -s $(IMAGE_SIZE) $@
 
 run: os-image.bin
-	qemu-system-x86_64 -drive file=os-image.bin,format=raw
+	qemu-system-x86_64 -drive file=os-image.bin,format=raw -netdev user,id=n0 -device rtl8139,netdev=n0
 
 clean:
 	rm -f *.o *.bin *.elf os-image.bin
