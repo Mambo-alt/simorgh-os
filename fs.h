@@ -4,7 +4,7 @@
 #define MAX_FILES 12
 #define MAX_FILENAME 32
 #define MAX_FILE_SECTORS 16
-#define FS_START_LBA 1000
+#define FS_START_LBA 2000
 
 #define FS_TYPE_FILE 0
 #define FS_TYPE_DIR  1

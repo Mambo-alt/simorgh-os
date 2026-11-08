@@ -79,3 +79,18 @@ int ata_write_sector(unsigned int lba, unsigned char *buffer) {
     if (ata_wait_bsy() != 0) return -1;
     return 0;
 }
+
+/* ATA CACHE FLUSH (0xE7): forces the drive to write its cache to the platter.
+   Returns 0 on success, -1 on timeout or drive error. */
+int ata_flush(void) {
+    if (ata_wait_bsy() != 0) return -1;
+
+    outb(0x1F6, 0xE0);
+    outb(0x1F7, 0xE7);
+
+    if (ata_wait_bsy() != 0) return -1;
+
+    /* bit 0 = ERR, bit 5 = DF (device fault) */
+    if (inb(0x1F7) & 0x21) return -1;
+    return 0;
+}
