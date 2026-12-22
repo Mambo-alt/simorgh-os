@@ -1,3 +1,4 @@
+#include "mem.h"
 #include "screen.h"
 
 #define SCREEN_ROWS 25
@@ -45,7 +46,7 @@ static void hide_cursor(void) {
 }
 
 static void push_scrollback_row(int screen_row) {
-    char *vga = (char *)0xB8000;
+    char *vga = VGA_TEXT_BUFFER;
     int idx;
     if (sb_count < SB_MAX) {
         idx = (sb_start + sb_count) % SB_MAX;
@@ -60,7 +61,7 @@ static void push_scrollback_row(int screen_row) {
 }
 
 static void save_current_screen(void) {
-    char *vga = (char *)0xB8000;
+    char *vga = VGA_TEXT_BUFFER;
     for (int r = 0; r < SCREEN_ROWS; r++) {
         for (int c = 0; c < SCREEN_COLS; c++) {
             saved_screen[r][c] = vga[(r * SCREEN_COLS + c) * 2];
@@ -74,7 +75,7 @@ static void save_current_screen(void) {
 }
 
 static void redraw_scroll_view(void) {
-    char *vga = (char *)0xB8000;
+    char *vga = VGA_TEXT_BUFFER;
 
     if (scroll_offset == 0) {
         if (saved_valid) {
@@ -176,7 +177,7 @@ void screen_set_cursor(int row, int col) {
 }
 
 void putchar(char c) {
-    char *video_memory = (char*) 0xb8000;
+    char *video_memory = VGA_TEXT_BUFFER;
 
     if (cursor_row >= SCREEN_ROWS) {
         push_scrollback_row(0);
@@ -237,7 +238,7 @@ void print(const char *str) {
 }
 
 void clear_screen(void) {
-    char *video_memory = (char*) 0xb8000;
+    char *video_memory = VGA_TEXT_BUFFER;
     for (int i = 0; i < SCREEN_ROWS * SCREEN_COLS * 2; i += 2) {
         video_memory[i]     = ' ';
         video_memory[i + 1] = 0x0F;

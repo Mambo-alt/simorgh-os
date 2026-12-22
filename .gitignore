@@ -6,3 +6,11 @@ kernel.elf
 kernel.bin
 boot.bin
 *.bak
+
+# disk images (they hold your users and files), temporary files, backups and local patches
+*.img
+*.tmp
+*.bak*
+bak_sp3/
+ext2src/
+*.patch

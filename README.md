@@ -2,7 +2,7 @@
 
 Simorgh OS is a small, from-scratch x86 operating system by Mambo. It boots from a raw disk image, enters 32-bit protected mode, initializes a minimal kernel, and provides an interactive shell with a crash-resistant filesystem and a small network stack.
 
-**Current version: 0.5.5**
+**Current version: 0.6.0**
 
 Simorgh is an experimental project, not a replacement for Linux or Windows. Its goal is to make the path from boot sector to usable system understandable, testable, and gradually more capable.
 
@@ -11,6 +11,12 @@ Simorgh is an experimental project, not a replacement for Linux or Windows. Its 
 I am building Simorgh to understand an operating system by building its layers myself: boot, interrupts, hardware I/O, a shell, storage, and networking. Terry Davis's independent approach to creating a personal operating system is an inspiration. Simorgh is its own project, with its own design and code.
 
 The aim is not to add features as quickly as possible. Each layer should remain understandable, and new features should be built on a stable foundation.
+
+## What's new in 0.6.0
+
+- **Users and permissions**: accounts with hashed passwords, a protected `admin`, `su`, `sudo`, file owners and `chmod`.
+- **ext2**: a second disk is mounted on `/home`, so files there survive reboots (uses [lwext4](https://github.com/gkostka/lwext4)).
+- Kernel size limit of 640 sectors (320 KiB).
 
 ## What's new in 0.5.x
 
@@ -105,21 +111,24 @@ Supported: IPv4, ARP, ICMP echo, UDP, DNS (A records), DHCP (no lease renewal). 
 
 ## Build and run
 
-You need an `i686-elf` cross-toolchain, NASM, GNU Make, `objcopy`, and QEMU (`qemu-system-x86_64`) available in your environment.
+You need an `i686-elf` cross-toolchain, NASM, GNU Make, `objcopy`, QEMU (`qemu-system-x86_64`) and, for the second disk, `mkfs.ext2`.
 
 ```sh
-make clean
 make
 make run
 ```
 
-`make` produces `os-image.bin`. `make run` starts the image in QEMU with a virtual RTL8139 network card:
+`make` produces `os-image.bin`. A rebuild only rewrites the boot sector and kernel, so users and files are kept; `make fresh` starts from an empty disk.
+
+To keep files in `/home`, create an ext2 disk once and start with it:
 
 ```sh
-qemu-system-x86_64 -drive file=os-image.bin,format=raw -netdev user,id=n0 -device rtl8139,netdev=n0
+dd if=/dev/zero of=ext2.img bs=1M count=64
+mkfs.ext2 -b 1024 ext2.img
+make run2
 ```
 
-The bootloader reads a fixed maximum of 124 kernel sectors (62 KiB) in one BIOS call. The build check rejects a kernel that exceeds this limit. The limit is set by `KERNEL_SECTORS` in `Makefile`, `boot.asm`, and `boot_config.inc`, and these values must match. Do not set it above 127, because many BIOSes cannot read more sectors in a single call.
+The bootloader can load at most 640 kernel sectors (320 KiB). The build check rejects a larger kernel.
 
 To test the "no internet" behavior, run QEMU with a restricted network:
 
@@ -137,6 +146,9 @@ qemu-system-x86_64 -drive file=os-image.bin,format=raw -netdev user,id=n0,restri
 | `shell.c` | Shell and commands |
 | `disk.c` | ATA PIO driver (read, write, cache flush) |
 | `fs.c` | SimorghFS v3 |
+| `vfs.c`, `tmpfs.c`, `devfs.c`, `ext2vfs.c` | Virtual file system and its drivers |
+| `lwext4/` | Vendored ext2 library and glue |
+| `users.c` | Accounts and passwords |
 | `io.h`, `fmt.c` | Port I/O helpers, number printing |
 | `timer.c` | Timer based on reading the PIT |
 | `pci.c` | PCI bus scan |
@@ -146,15 +158,15 @@ qemu-system-x86_64 -drive file=os-image.bin,format=raw -netdev user,id=n0,restri
 ## Limitations
 
 - This is an early experimental system. Test it in QEMU; do not assume it is ready for everyday use or real hardware.
-- The kernel is close to its size limit (about 55 KiB of 62 KiB). Larger features will need a smaller build first (for example `-Os`).
+- `ls`, `cat` and `write` still use SimorghFS; use `vls`, `vcat` and `vwrite` for `/home` and other VFS paths.
 - The network driver supports only the RTL8139, which is rare on real PCs. Most laptops need a different driver, and Wi-Fi is out of reach for now.
 - DHCP leases are not renewed, and DNS results are not cached.
 - SimorghFS has a small, fixed number of entries (12) and a fixed per-file size limit (8 KiB).
-- There is no multitasking, user-mode process isolation, TCP, or graphical desktop yet.
+- There is no TCP or graphical desktop yet.
 
 ## Roadmap
 
-- Smaller kernel build (`-Os`) to make room for new features.
+- Move the shell's file commands to the VFS.
 - Drivers for real network cards.
 - TCP and a simple HTTP client.
 - DHCP lease renewal and a DNS cache.

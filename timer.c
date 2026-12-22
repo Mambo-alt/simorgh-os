@@ -20,10 +20,15 @@ void timer_init(void) {
 }
 
 unsigned int timer_ticks(void) {
+    unsigned int flags, result;
+    /* the clock interrupt also calls this, so keep it atomic */
+    __asm__ volatile ("pushf; pop %0; cli" : "=r"(flags) : : "memory");
     unsigned int cur = pit_read();
     total_ticks += (last_count - cur) & 0xFFFF;
     last_count = cur;
-    return total_ticks;
+    result = total_ticks;
+    __asm__ volatile ("push %0; popf" : : "r"(flags) : "memory", "cc");
+    return result;
 }
 
 unsigned int timer_ms(void) {

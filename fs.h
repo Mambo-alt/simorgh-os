@@ -22,6 +22,7 @@
 #define FS_ERR_NOTEMPTY -10
 #define FS_ERR_CYCLE -11
 #define FS_ERR_CORRUPT -12
+#define FS_ERR_PERM -13          /* permission denied */
 
 #define FS_STATE_OK    0
 #define FS_STATE_IOERR 1
@@ -33,6 +34,9 @@ int fs_write(const char *name, const unsigned char *data, unsigned int size);
 int fs_read(const char *name, unsigned char *buffer, unsigned int buffer_capacity, unsigned int *size);
 int fs_delete(const char *name);
 void fs_list(void);
+void fs_list_long(void);                       /* like ls -l: mode, owner, size, name */
+int fs_chmod(const char *name, unsigned int mode);   /* owner or root */
+int fs_chown(const char *name, unsigned int uid);    /* root only */
 void fs_selftest(void);
 int fs_status(void);
 int fs_format(void);

@@ -1,3 +1,4 @@
+#include "mem.h"
 #include "rtl8139.h"
 #include "pci.h"
 #include "io.h"
@@ -48,7 +49,7 @@ static int tx_cur = 0;
 
 static void rx_setup(void) {
     rx_off = 0;
-    outl(io + REG_RBSTART, (unsigned int)rx_buf);
+    outl(io + REG_RBSTART, V2P(rx_buf));
     outw(io + REG_IMR, 0x0000);
     outl(io + REG_RCR, RCR_VALUE);
     outb(io + REG_CR, CR_RE | CR_TE);
@@ -100,7 +101,7 @@ int rtl8139_send(const unsigned char *frame, unsigned int len) {
     for (unsigned int i = 0; i < len; i++) tx_buf[tx_cur][i] = frame[i];
     for (unsigned int i = len; i < n; i++) tx_buf[tx_cur][i] = 0;
 
-    outl(io + REG_TSAD0 + tx_cur * 4, (unsigned int)tx_buf[tx_cur]);
+    outl(io + REG_TSAD0 + tx_cur * 4, V2P(tx_buf[tx_cur]));
     outl(io + REG_TSD0 + tx_cur * 4, n);        /* writing the size starts the DMA */
 
     unsigned int t0 = timer_ticks();

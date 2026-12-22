@@ -1,6 +1,7 @@
 #include "fs.h"
 #include "disk.h"
 #include "screen.h"
+#include "users.h"
 
 /*
  * SimorghFS v0.4.2 - crash-safe filesystem
@@ -41,6 +42,8 @@ struct file_entry {
     unsigned char type;
     unsigned char parent;
     unsigned char slot;
+    unsigned short uid;      /* owner (kept after the entries in the table, old tables read as 0) */
+    unsigned short mode;     /* 0x8000 | permission bits; 0 = not set (root, 0644 / 0755) */
 };
 
 static struct file_entry files[MAX_FILES];
@@ -54,6 +57,8 @@ static int fault_countdown = -1; /* selftest only: simulated power loss */
 
 _Static_assert(FS_HEADER_BYTES + MAX_FILES * FS_ENTRY_BYTES <= FS_TABLE_BYTES,
                "file table does not fit in the table copy");
+#define FS_PERM_OFFSET (FS_HEADER_BYTES + MAX_FILES * FS_ENTRY_BYTES)   /* owner+mode of each entry, 4 bytes each */
+_Static_assert(FS_PERM_OFFSET + MAX_FILES * 4 <= FS_TABLE_BYTES, "owner/mode area does not fit in the table copy");
 _Static_assert(MAX_FILES < FS_ROOT, "MAX_FILES must be below FS_ROOT");
 
 /* ---------- small helpers ---------- */
@@ -120,6 +125,47 @@ static unsigned char cwd_byte(void) {
     return (cwd == -1) ? FS_ROOT : (unsigned char)cwd;
 }
 
+/* ---------- who may do what ---------- */
+
+extern unsigned int proc_uid(void);       /* the current process (proc.c) */
+extern unsigned int proc_umask(void);
+
+#define P_R 4
+#define P_W 2
+#define P_X 1
+
+/* permission bits of entry i; i == -1 is the top directory, which behaves like /tmp (1777) */
+static unsigned int entry_mode(int i) {
+    if (i < 0) return 0777;
+    if (files[i].mode & 0x8000u) return files[i].mode & 0777u;
+    return files[i].type == FS_TYPE_DIR ? 0755u : 0644u;
+}
+
+static unsigned int entry_uid(int i) { return i < 0 ? 0 : files[i].uid; }
+
+static int may(int i, int want) {
+    unsigned int uid = proc_uid();
+    if (uid == 0) return 1;                                   /* root */
+    unsigned int m = entry_mode(i);
+    unsigned int have = (uid == entry_uid(i)) ? (m >> 6) & 7 : m & 7;   /* no groups on this fs */
+    return ((unsigned int)want & ~have) == 0;
+}
+
+/* deleting / renaming inside directory d: needs w+x on it, and in a sticky directory
+   (the top directory always is) only the owner of the file or of the directory */
+static int may_remove(int d, int idx) {
+    if (!may(d, P_W | P_X)) return 0;
+    unsigned int uid = proc_uid();
+    if (uid == 0) return 1;
+    if (d < 0) return uid == files[idx].uid;
+    return uid == files[idx].uid || uid == files[d].uid;
+}
+
+static void set_new_owner(int i, unsigned int mode) {
+    files[i].uid = (unsigned short)proc_uid();
+    files[i].mode = (unsigned short)(0x8000u | (mode & ~proc_umask() & 0777u));
+}
+
 static int find_in_cwd(const char *name) {
     unsigned char parent = cwd_byte();
     for (int i = 0; i < MAX_FILES; i++) {
@@ -156,6 +202,8 @@ static void entry_copy(struct file_entry *dst, const struct file_entry *src) {
     dst->type = src->type;
     dst->parent = src->parent;
     dst->slot = src->slot;
+    dst->uid = src->uid;
+    dst->mode = src->mode;
 }
 
 static void snapshot(void) {
@@ -175,6 +223,8 @@ static void table_clear(void) {
         files[i].name[0] = '\0';
         files[i].size = 0;
         files[i].crc = 0;
+        files[i].uid = 0;
+        files[i].mode = 0;
     }
 }
 
@@ -252,6 +302,16 @@ static void table_serialize(unsigned int gen) {
         p += FS_ENTRY_BYTES;
     }
 
+    /* owner and mode live in the unused space after the entries, so tables written by
+       older versions (zeros there) still load: they simply mean "root, default mode" */
+    for (int i = 0; i < MAX_FILES; i++) {
+        unsigned char *q = tbuf + FS_PERM_OFFSET + i * 4;
+        q[0] = (unsigned char)files[i].uid;
+        q[1] = (unsigned char)(files[i].uid >> 8);
+        q[2] = (unsigned char)files[i].mode;
+        q[3] = (unsigned char)(files[i].mode >> 8);
+    }
+
     /* crc field (bytes 8..11) is still zero here */
     wr32(tbuf + 8, ~crc_update(CRC_INIT, tbuf, FS_TABLE_BYTES));
 }
@@ -270,6 +330,11 @@ static int table_parse(void) {
         files[i].size = rd32(p + 4 + MAX_FILENAME);
         files[i].crc = rd32(p + 8 + MAX_FILENAME);
         p += FS_ENTRY_BYTES;
+    }
+    for (int i = 0; i < MAX_FILES; i++) {
+        const unsigned char *q = tbuf + FS_PERM_OFFSET + i * 4;
+        files[i].uid = (unsigned short)(q[0] | (q[1] << 8));
+        files[i].mode = (unsigned short)(q[2] | (q[3] << 8));
     }
     return 0;
 }
@@ -413,6 +478,7 @@ int fs_create(const char *name) {
     if (fs_state != FS_STATE_OK) return FS_ERR_CORRUPT;
     if (!name_valid(name)) return FS_ERR_BADNAME;
     if (find_in_cwd(name) != -1) return FS_ERR_EXISTS;
+    if (!may(cwd, P_W | P_X)) return FS_ERR_PERM;          /* creating changes the directory */
     for (int i = 0; i < MAX_FILES; i++) {
         if (!files[i].used) {
             snapshot();
@@ -423,6 +489,7 @@ int fs_create(const char *name) {
             files[i].slot = 0;
             files[i].size = 0;
             files[i].crc = 0;
+            set_new_owner(i, 0666);
             if (fs_commit() != 0) {
                 rollback();
                 return FS_ERR_DISK;
@@ -437,6 +504,7 @@ int fs_mkdir(const char *name) {
     if (fs_state != FS_STATE_OK) return FS_ERR_CORRUPT;
     if (!name_valid(name)) return FS_ERR_BADNAME;
     if (find_in_cwd(name) != -1) return FS_ERR_EXISTS;
+    if (!may(cwd, P_W | P_X)) return FS_ERR_PERM;          /* creating changes the directory */
     for (int i = 0; i < MAX_FILES; i++) {
         if (!files[i].used) {
             snapshot();
@@ -447,6 +515,7 @@ int fs_mkdir(const char *name) {
             files[i].slot = 0;
             files[i].size = 0;
             files[i].crc = 0;
+            set_new_owner(i, 0777);
             if (fs_commit() != 0) {
                 rollback();
                 return FS_ERR_DISK;
@@ -469,6 +538,7 @@ int fs_chdir(const char *name) {
     int idx = find_in_cwd(name);
     if (idx == -1) return FS_ERR_NOFILE;
     if (files[idx].type != FS_TYPE_DIR) return FS_ERR_NOTDIR;
+    if (!may(idx, P_X)) return FS_ERR_PERM;
     cwd = idx;
     return FS_OK;
 }
@@ -527,6 +597,7 @@ int fs_write(const char *name, const unsigned char *data, unsigned int size) {
     int idx = find_in_cwd(name);
     if (idx == -1) return FS_ERR_NOFILE;
     if (files[idx].type != FS_TYPE_FILE) return FS_ERR_ISDIR;
+    if (!may(cwd, P_X) || !may(idx, P_W)) return FS_ERR_PERM;
 
     int new_slot = 1 - (int)files[idx].slot;
     unsigned int base = file_lba(idx, new_slot);
@@ -564,6 +635,7 @@ int fs_read(const char *name, unsigned char *buffer, unsigned int buffer_capacit
     int idx = find_in_cwd(name);
     if (idx == -1) return FS_ERR_NOFILE;
     if (files[idx].type != FS_TYPE_FILE) return FS_ERR_ISDIR;
+    if (!may(cwd, P_X) || !may(idx, P_R)) return FS_ERR_PERM;
     if (files[idx].size > buffer_capacity) return FS_ERR_TOOBIG_BUFFER;
 
     unsigned int total = files[idx].size;
@@ -595,6 +667,7 @@ int fs_delete(const char *name) {
     if (!name_valid(name)) return FS_ERR_BADNAME;
     int idx = find_in_cwd(name);
     if (idx == -1) return FS_ERR_NOFILE;
+    if (!may_remove(cwd, idx)) return FS_ERR_PERM;
     if (files[idx].type == FS_TYPE_DIR) {
         unsigned char parent = (unsigned char)idx;
         for (int i = 0; i < MAX_FILES; i++) {
@@ -619,6 +692,7 @@ int fs_move(const char *name, const char *dest) {
     if (!name_valid(name)) return FS_ERR_BADNAME;
     int idx = find_in_cwd(name);
     if (idx == -1) return FS_ERR_NOFILE;
+    if (!may_remove(cwd, idx)) return FS_ERR_PERM;        /* moving takes it out of this directory */
 
     int destidx = find_in_cwd(dest);
     if (destidx != -1 && files[destidx].type == FS_TYPE_DIR) {
@@ -639,6 +713,7 @@ int fs_move(const char *name, const char *dest) {
             }
         }
 
+        if (!may(destidx, P_W | P_X)) return FS_ERR_PERM;
         unsigned char destparent = (unsigned char)destidx;
         for (int i = 0; i < MAX_FILES; i++) {
             if (files[i].used && files[i].parent == destparent &&
@@ -674,6 +749,7 @@ int fs_copy(const char *name, const char *dest) {
     int idx = find_in_cwd(name);
     if (idx == -1) return FS_ERR_NOFILE;
     if (files[idx].type != FS_TYPE_FILE) return FS_ERR_ISDIR;
+    if (!may(cwd, P_X) || !may(idx, P_R)) return FS_ERR_PERM;
 
     unsigned char target_parent = cwd_byte();
     char target_name[MAX_FILENAME];
@@ -686,6 +762,8 @@ int fs_copy(const char *name, const char *dest) {
         if (!name_valid(dest)) return FS_ERR_BADNAME;
         str_copy(target_name, dest);
     }
+
+    if (!may(target_parent == FS_ROOT ? -1 : (int)target_parent, P_W | P_X)) return FS_ERR_PERM;
 
     for (int i = 0; i < MAX_FILES; i++) {
         if (files[i].used && files[i].parent == target_parent &&
@@ -729,6 +807,8 @@ int fs_copy(const char *name, const char *dest) {
     files[newidx].slot = 0;
     files[newidx].size = size;
     files[newidx].crc = ~crc;
+    files[newidx].uid = (unsigned short)proc_uid();       /* the copy belongs to whoever made it */
+    files[newidx].mode = (unsigned short)(0x8000u | (entry_mode(idx) & ~proc_umask() & 0777u));
     if (fs_commit() != 0) {
         rollback();
         return FS_ERR_DISK;
@@ -739,6 +819,7 @@ int fs_copy(const char *name, const char *dest) {
 int fs_complete(const char *prefix, char *out, unsigned int out_cap) {
     if (!prefix || !out || out_cap == 0) return -1;
     out[0] = '\0';
+    if (!may(cwd, P_R)) return -1;
 
     unsigned char parent = cwd_byte();
     int plen = str_len(prefix);
@@ -773,6 +854,7 @@ int fs_complete(const char *prefix, char *out, unsigned int out_cap) {
 }
 
 void fs_list_prefix(const char *prefix) {
+    if (!may(cwd, P_R)) return;
     unsigned char parent = cwd_byte();
     int plen = str_len(prefix);
     int any = 0;
@@ -796,6 +878,7 @@ void fs_list_prefix(const char *prefix) {
 }
 
 void fs_list(void) {
+    if (!may(cwd, P_R)) { print("ls: permission denied\n"); return; }
     int any = 0;
     unsigned char parent = cwd_byte();
     for (int i = 0; i < MAX_FILES; i++) {
@@ -807,6 +890,60 @@ void fs_list(void) {
         }
     }
     if (!any) print("(empty)\n");
+}
+
+static void mode_string(char *out, int is_dir, unsigned int m) {
+    out[0] = is_dir ? 'd' : '-';
+    for (int k = 0; k < 9; k++) out[1 + k] = (m & (0400u >> k)) ? "rwxrwxrwx"[k] : '-';
+    out[10] = '\0';
+}
+
+void fs_list_long(void) {
+    if (!may(cwd, P_R)) { print("ls: permission denied\n"); return; }
+    int any = 0;
+    unsigned char parent = cwd_byte();
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (!files[i].used || files[i].parent != parent) continue;
+        char ms[11];
+        mode_string(ms, files[i].type == FS_TYPE_DIR, entry_mode(i));
+        print(ms);
+        print("  ");
+        const char *owner = users_name_of_uid(files[i].uid);
+        print(owner ? owner : "?");
+        for (int k = str_len(owner ? owner : "?"); k < 8; k++) print(" ");
+        print("  ");
+        print_dec(files[i].size);
+        print("  ");
+        print(files[i].name);
+        if (files[i].type == FS_TYPE_DIR) print("/");
+        print("\n");
+        any = 1;
+    }
+    if (!any) print("(empty)\n");
+}
+
+int fs_chmod(const char *name, unsigned int mode) {
+    if (fs_state != FS_STATE_OK) return FS_ERR_CORRUPT;
+    if (!name_valid(name)) return FS_ERR_BADNAME;
+    int idx = find_in_cwd(name);
+    if (idx == -1) return FS_ERR_NOFILE;
+    if (proc_uid() != 0 && proc_uid() != files[idx].uid) return FS_ERR_PERM;
+    snapshot();
+    files[idx].mode = (unsigned short)(0x8000u | (mode & 0777u));
+    if (fs_commit() != 0) { rollback(); return FS_ERR_DISK; }
+    return FS_OK;
+}
+
+int fs_chown(const char *name, unsigned int uid) {
+    if (fs_state != FS_STATE_OK) return FS_ERR_CORRUPT;
+    if (!name_valid(name)) return FS_ERR_BADNAME;
+    int idx = find_in_cwd(name);
+    if (idx == -1) return FS_ERR_NOFILE;
+    if (proc_uid() != 0) return FS_ERR_PERM;                 /* only root gives files away */
+    snapshot();
+    files[idx].uid = (unsigned short)uid;
+    if (fs_commit() != 0) { rollback(); return FS_ERR_DISK; }
+    return FS_OK;
 }
 
 /* ---------- self-test ---------- */

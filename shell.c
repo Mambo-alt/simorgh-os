@@ -1,9 +1,18 @@
 #include "shell.h"
 #include "screen.h"
 #include "fs.h"
+#include "disk.h"
 #include "pci.h"
 #include "rtl8139.h"
 #include "net.h"
+#include "heap.h"
+#include "vmm.h"
+#include "vfs.h"
+#include "proc.h"
+#include "initrd.h"
+#include "users.h"
+#include "fmt.h"
+#include "timer.h"
 
 static inline void outb(unsigned short port, unsigned char val) {
     asm volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -223,6 +232,212 @@ static void tab_complete(void) {
     }
 }
 
+/* ---- who is using the shell ---- */
+
+static char session_user[USER_NAME_MAX + 1] = "admin";    /* the live session account */
+static int  session_uid = 0;
+static int  locked = 0;              /* 1 = the console waits at "simorgh login:" */
+static int  quiet = 0;               /* 1 = shell_prompt() prints nothing (inside sudo) */
+
+#define SU_DEPTH 4
+static char su_stack[SU_DEPTH][USER_NAME_MAX + 1];   /* sessions we can return to with logout */
+static int  su_depth = 0;
+
+static int is_admin(void) {
+    return session_uid == 0;
+}
+
+static void copy_name(char *dst, const char *src) {
+    int i = 0;
+    while (src[i] && i < USER_NAME_MAX) { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+}
+
+/* Make `name` the active session. The shell is the kernel process, so it takes this
+   user's rights: every file command typed at the prompt is checked as this user. */
+static void set_session(const char *name) {
+    copy_name(session_user, name);
+    int uid = str_eq(name, "admin") ? 0 : users_uid(name);
+    session_uid = uid < 0 ? 65534 : uid;                     /* unknown = nobody */
+    current->uid = session_uid;
+    current->gid = session_uid;
+}
+
+static void delay_1s(void) {
+    unsigned int t0 = timer_ms();
+    while (timer_ms() - t0 < 1000) { }                       /* wrong password: wait a second */
+}
+
+/* sudo runs one command as admin and then goes back to who you were */
+static int  sudo_active = 0;
+static char sudo_saved[USER_NAME_MAX + 1];
+
+static void sudo_end(void) {
+    if (!sudo_active) return;
+    sudo_active = 0;
+    set_session(sudo_saved);
+}
+
+/* ---- hidden password entry (used by passadd and login) ---- */
+
+static int  pw_mode = 0;      /* 0 = off, 1 = new password, 2 = retype, 3 = login, 4 = current password (before a change), 5 = sudo, 6 = su */
+static char pw_cmd[LINE_MAX + 1];        /* the command waiting for the sudo password */
+static char pw_user[USER_NAME_MAX + 1];
+static char pw_first[PW_MAX + 1];
+static char pw_buf[PW_MAX + 1];
+static int  pw_len = 0;
+
+static void pw_wipe(void) {
+    for (int i = 0; i < PW_MAX + 1; i++) { pw_first[i] = 0; pw_buf[i] = 0; }
+    pw_len = 0;
+    pw_mode = 0;
+    sudo_end();                         /* a sudo command that was still asking is finished now */
+}
+
+static void pw_ask(int mode, const char *user, const char *label) {
+    copy_name(pw_user, user);
+    pw_len = 0;
+    pw_mode = mode;
+    print(label);
+    print(": ");
+    set_input_boundary();
+}
+
+static void run_sudo(char *cmd) {
+    copy_name(sudo_saved, session_user);
+    sudo_active = 1;
+    set_session("admin");
+    quiet = 1;
+    shell_execute(cmd);
+    quiet = 0;
+    if (pw_mode == 0) {                 /* done; if the command is asking for a password, pw_wipe() ends sudo later */
+        sudo_end();
+        shell_prompt();
+    }
+}
+
+static void pw_start(const char *user) {
+    int i = 0;
+    while (user[i] && i < USER_NAME_MAX) { pw_user[i] = user[i]; i++; }
+    pw_user[i] = '\0';
+    pw_len = 0;
+    pw_mode = 1;
+    print("New password for ");
+    print(pw_user);
+    print(": ");
+    set_input_boundary();
+}
+
+static void pw_start_login(const char *user) {
+    int i = 0;
+    while (user[i] && i < USER_NAME_MAX) { pw_user[i] = user[i]; i++; }
+    pw_user[i] = '\0';
+    pw_len = 0;
+    pw_mode = 3;
+    print("Password for ");
+    print(pw_user);
+    print(": ");
+    set_input_boundary();
+}
+
+static void pw_event(key_event_t *ev) {
+    switch (ev->type) {
+        case KEY_CHAR:
+            if (pw_len < PW_MAX) pw_buf[pw_len++] = ev->ch;      /* nothing is echoed */
+            break;
+
+        case KEY_BACKSPACE:
+            if (pw_len > 0) pw_buf[--pw_len] = '\0';
+            break;
+
+        case KEY_CTRL_C:
+            print("^C\n");
+            pw_wipe();
+            shell_prompt();
+            break;
+
+        case KEY_ENTER:
+            putchar('\n');
+            pw_buf[pw_len] = '\0';
+            if (pw_mode == 3 || pw_mode == 6) {
+                int su = (pw_mode == 6);
+                if (users_check_password(pw_user, pw_buf)) {
+                    if (su) copy_name(su_stack[su_depth++], session_user);
+                    else    su_depth = 0;
+                    set_session(pw_user);
+                    locked = 0;
+                    print(su ? "Switched to " : "Logged in as "); print(session_user); print(".\n");
+                } else {
+                    delay_1s();
+                    print(su ? "su: Authentication failure.\n" : "Login incorrect.\n");
+                }
+                pw_wipe();
+                shell_prompt();
+            } else if (pw_mode == 4) {
+                if (users_check_password(pw_user, pw_buf)) {
+                    for (int i = 0; i < PW_MAX + 1; i++) pw_buf[i] = 0;
+                    pw_len = 0;
+                    pw_mode = 1;
+                    print("New password for "); print(pw_user); print(": ");
+                    set_input_boundary();
+                } else {
+                    delay_1s();
+                    print("passwd: Authentication failure. Nothing changed.\n");
+                    pw_wipe();
+                    shell_prompt();
+                }
+            } else if (pw_mode == 5) {
+                if (users_check_password(pw_user, pw_buf)) {
+                    char cmd[LINE_MAX + 1];
+                    int k = 0;
+                    while (pw_cmd[k] && k < LINE_MAX) { cmd[k] = pw_cmd[k]; k++; }
+                    cmd[k] = '\0';
+                    pw_wipe();
+                    run_sudo(cmd);
+                } else {
+                    delay_1s();
+                    print("sudo: incorrect password.\n");
+                    pw_wipe();
+                    shell_prompt();
+                }
+            } else if (pw_mode == 1) {
+                if (pw_len < PW_MIN) {
+                    print("Password must be at least 4 characters. Nothing changed.\n");
+                    pw_wipe();
+                    shell_prompt();
+                    return;
+                }
+                for (int i = 0; i <= pw_len; i++) pw_first[i] = pw_buf[i];
+                for (int i = 0; i < PW_MAX + 1; i++) pw_buf[i] = 0;
+                pw_len = 0;
+                pw_mode = 2;
+                print("Retype password: ");
+                set_input_boundary();
+            } else {
+                int same = 1;
+                for (int i = 0; i <= PW_MAX; i++) {
+                    if (pw_first[i] != pw_buf[i]) same = 0;
+                    if (pw_first[i] == '\0' && pw_buf[i] == '\0') break;
+                }
+                if (!same) {
+                    print("Passwords do not match. Nothing changed.\n");
+                } else if (users_set_password(pw_user, pw_buf) != USERS_OK) {
+                    print("Error: could not set the password.\n");
+                } else if (users_save() != USERS_OK) {
+                    print("Password set, but it could not be saved to disk (it will be lost at reboot).\n");
+                } else {
+                    print("Password updated.\n");
+                }
+                pw_wipe();
+                shell_prompt();
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
 void shell_handle_event(key_event_t *ev) {
 
     if (screen_is_scrolled()) {
@@ -262,6 +477,11 @@ void shell_handle_event(key_event_t *ev) {
     }
     if (ev->type == KEY_DOWN && (ev->mods & 1)) {
         screen_scroll(-5);
+        return;
+    }
+
+    if (pw_mode) {
+        pw_event(ev);
         return;
     }
 
@@ -393,16 +613,23 @@ static void print_fs_error(int code) {
     if (code == FS_ERR_ISDIR) { print("Error: is a directory.\n"); return; }
     if (code == FS_ERR_NOTEMPTY) { print("Error: directory not empty.\n"); return; }
     if (code == FS_ERR_CORRUPT) { print("Error: filesystem is damaged, writes are disabled. Use 'format yes' to reset.\n"); return; }
+    if (code == FS_ERR_PERM) { print("Error: permission denied.\n"); return; }
     if (code == FS_ERR_CYCLE) { print("Error: cannot move a directory into itself or its child.\n"); return; }
     print("Error: filesystem error.\n");
 }
 
 void shell_prompt(void) {
-    char path[128];
-    fs_pwd(path, sizeof(path));
-    print("simorgh:");
-    print(path);
-    print("> ");
+    if (quiet) return;
+    if (locked) {
+        print("simorgh login: ");
+    } else {
+        char path[128];
+        fs_pwd(path, sizeof(path));
+        print(session_user);
+        print("@simorgh:");
+        print(path);
+        print("> ");
+    }
     set_input_boundary();
     screen_get_cursor(&input_start_row, &input_start_col);
     input_max_used = 0;
@@ -416,7 +643,24 @@ void shell_init(void) {
     history_view   = -1;
     input_max_used = 0;
     mem_zero(line_buf, LINE_MAX + 1);
-print("\nType 'help' for a list of commands.\n");
+set_session("admin");
+    if (users_has_password("admin")) {
+        locked = 1;                                       /* admin has a password: nobody gets in without it */
+        copy_name(session_user, "");
+        session_uid = 65534; current->uid = current->gid = 65534;
+        print("\nSimorgh. Log in as 'admin' or as one of the users.\n");
+    } else {
+        print("\nSimorgh live session (you are 'admin'). Type 'help' for a list of commands.\n");
+        print("Note: admin has no password, so anyone at this keyboard is admin. Set one: passadd admin\n");
+    }
+    if (locked) {
+    } else if (users_count() == 0) {
+        print("Setup: no users yet. Create one with 'useradd <name>', then 'passadd <name>'.\n");
+    } else {
+        print("Users:");
+        for (int i = 0; i < users_count(); i++) { print(" "); print(users_name(i)); }
+        print("  (log in with 'login <name>')\n");
+    }
     if (fs_status() == FS_STATE_BAD) {
         print("Warning: filesystem is damaged or unrecognized. Writes are disabled.\n");
         print("Use 'format yes' to reset it (all data will be lost).\n");
@@ -426,9 +670,172 @@ print("\nType 'help' for a list of commands.\n");
     shell_prompt();
 }
 
+/* Runs "/bin/<word>" (or an absolute path) with the rest of the line as arguments.
+   Returns 0 when there is no such program. */
+static int run_program(char *line) {
+    char *argv[16];
+    char path[64];
+    int argc = 0;
+    char *p = line;
+
+    while (*p && argc < 15) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) *p++ = '\0';
+    }
+    if (argc == 0) return 0;
+    argv[argc] = 0;
+
+    if (argv[0][0] == '/') {
+        int n = 0;
+        while (argv[0][n] && n < 63) { path[n] = argv[0][n]; n++; }
+        path[n] = '\0';
+    } else {
+        int n = 0;
+        const char *pre = "/bin/";
+        while (pre[n]) { path[n] = pre[n]; n++; }
+        for (int i = 0; argv[0][i] && n < 63; i++) path[n++] = argv[0][i];
+        path[n] = '\0';
+    }
+
+    vfs_stat_t st;
+    if (vfs_stat(path, &st) != 0 || st.type != VFS_FILE) return 0;
+
+    int uid = session_uid;
+    int status = 0;
+    int r = proc_run_foreground(path, argv, uid, &status);
+    if (r < 0) {
+        print(argv[0]); print(": cannot run (error "); print_dec((unsigned int)-r); print(")\n");
+    } else if (status & 0x7F) {
+        print("[process ended by signal "); print_dec((unsigned int)(status & 0x7F)); print("]\n");
+    } else if (status != 0) {
+        print("[exit status "); print_dec((unsigned int)((status >> 8) & 0xFF)); print("]\n");
+    }
+    return 1;
+}
+
+/* ---- small helpers for the account and permission commands ---- */
+
+static char *tok(char **p) {                      /* next space-separated word, or 0 */
+    char *q = *p;
+    while (*q == ' ') q++;
+    if (!*q) { *p = q; return 0; }
+    char *t = q;
+    while (*q && *q != ' ') q++;
+    if (*q) *q++ = '\0';
+    *p = q;
+    return t;
+}
+
+static int parse_octal(const char *q, unsigned int *out) {
+    unsigned int v = 0;
+    int n = 0;
+    if (!*q) return 0;
+    for (; *q; q++, n++) {
+        if (*q < '0' || *q > '7' || n >= 4) return 0;
+        v = v * 8 + (unsigned int)(*q - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+static int has_slash(const char *q) {
+    for (; *q; q++) if (*q == '/') return 1;
+    return 0;
+}
+
+static void print_octal4(unsigned int v) {
+    for (int sh = 9; sh >= 0; sh -= 3) putchar((char)('0' + ((v >> sh) & 7)));
+}
+
+static void print_errno(int r) {
+    switch (-r) {
+        case 1:  print("Operation not permitted"); break;
+        case 2:  print("No such file or directory"); break;
+        case 13: print("Permission denied"); break;
+        case 17: print("File exists"); break;
+        case 20: print("Not a directory"); break;
+        case 21: print("Is a directory"); break;
+        case 39: print("Directory not empty"); break;
+        default: print("error "); print_dec((unsigned int)-r); break;
+    }
+    print("\n");
+}
+
+static int resolve_uid(const char *who) {         /* user name or number -> uid, -1 if unknown */
+    if (str_eq(who, "admin")) return 0;
+    if (users_exists(who)) return users_uid(who);
+    int v = 0;
+    if (!*who) return -1;
+    for (const char *q = who; *q; q++) {
+        if (*q < '0' || *q > '9') return -1;
+        v = v * 10 + (*q - '0');
+    }
+    return v;
+}
+
+static void print_id(const char *name) {
+    int uid = str_eq(name, "admin") ? 0 : users_uid(name);
+    print("uid="); print_dec((unsigned int)uid); print("("); print(name); print(") ");
+    print("gid="); print_dec((unsigned int)uid); print("("); print(name); print(") ");
+    print("groups="); print_dec((unsigned int)uid); print("("); print(name); print(")");
+    if (users_can_sudo(name)) print(",27(sudo)");
+    print("\n");
+}
+
+/* ls -l for a directory of the VFS (tmpfs, /dev, later ext2) */
+static void vfs_long_list(const char *dir) {
+    int fd = vfs_open(dir, O_RDONLY);
+    if (fd < 0) { print("vls: "); print_errno(fd); return; }
+    vfs_dirent_t de;
+    int shown = 0;
+    for (unsigned int i = 0; vfs_readdir(fd, i, &de) == 0; i++) {
+        char full[VFS_PATH_MAX];
+        unsigned int n = 0;
+        for (const char *q = dir; *q && n < sizeof(full) - 2; q++) full[n++] = *q;
+        if (n == 0 || full[n - 1] != '/') full[n++] = '/';
+        for (const char *q = de.name; *q && n < sizeof(full) - 1; q++) full[n++] = *q;
+        full[n] = '\0';
+        vfs_stat_t st;
+        if (vfs_stat(full, &st) != 0) continue;
+        char ms[11];
+        ms[0] = st.type == VFS_DIR ? 'd' : st.type == VFS_CHR ? 'c' : '-';
+        for (int k = 0; k < 9; k++) ms[1 + k] = (st.mode & (0400u >> k)) ? "rwxrwxrwx"[k] : '-';
+        if (st.mode & VFS_ISVTX) ms[9] = (ms[9] == 'x') ? 't' : 'T';
+        ms[10] = '\0';
+        const char *owner = users_name_of_uid(st.uid);
+        print(ms); print("  ");
+        print(owner ? owner : "?");
+        for (int k = str_len(owner ? owner : "?"); k < 8; k++) print(" ");
+        print("  "); print_dec(st.size); print("  ");
+        print(de.name);
+        if (st.type == VFS_DIR) print("/");
+        print("\n");
+        shown++;
+    }
+    if (!shown) print("(empty)\n");
+    vfs_close(fd);
+}
+
+static int is_session_command(const char *c) {    /* things that change who you are: not allowed inside sudo */
+    return str_eq(c, "su") || starts_with(c, "su ") || starts_with(c, "login") ||
+           str_eq(c, "logout") || starts_with(c, "sudo");
+}
+
+void perm_selftest(void);
+void ext2_test(void);
+void ext2_fstest(void);
+
 void shell_execute(char *line) {
     if (str_len(line) == 0) {
         shell_prompt();
+        return;
+    }
+
+    if (locked) {                      /* the login prompt: what is typed is the user name */
+        pw_ask(3, line, "Password");   /* also asked for names that do not exist, so it does not leak which do */
         return;
     }
 
@@ -448,6 +855,29 @@ void shell_execute(char *line) {
         print("  mv <src> <dst>  - rename, or move into a directory\n");
         print("  cp <src> <dst>  - copy a file\n");
         print("  fstest          - run filesystem self-test\n");
+        print("  heap            - show kernel heap usage\n");
+        print("  heaptest        - run heap self-test\n");
+        print("  memtest         - run paging self-test\n");
+        print("  vfstest         - run VFS self-test\n");
+        print("  bdtest          - run second-disk (ext2) read self-test\n");
+        print("  proctest        - run process self-test\n");
+        print("  <program> [args] - run /bin/<program> (hello, ls, cat, catline, ...)\n");
+        print("  accounttest     - run account self-test\n");
+        print("  useradd <name>  - create a user (admin)\n");
+        print("  userdel <name>  - delete a user (admin)\n");
+        print("  passadd <name>  - set a user's password; 'passwd' changes your own\n");
+        print("  sudoadd/sudodel <name> - give / take the right to use sudo (admin)\n");
+        print("  login <name>    - log in as a user (asks the password)\n");
+        print("  su [name]       - become another user (admin by default); logout returns\n");
+        print("  sudo <command>  - run one command as admin (asks your own password)\n");
+        print("  logout          - leave the session (back to the login prompt if admin has a password)\n");
+        print("  whoami, id, users - who you are, your ids, all accounts\n");
+        print("  ls -l           - list with owner and permissions; vls <dir> does it for /bin, /home, ...\n");
+        print("  chmod <mode> <file>, chown <user> <file>, umask [mode] - permissions\n");
+        print("  permtest        - run permission self-test (admin)\n");
+        print("  ext2test        - show what is on the second disk (ext2)\n");
+        print("  ext2fstest      - run the ext2 file system self-test (admin)\n");
+        print("  vls, vcat, vwrite, vmkdir, vrm - files on the VFS: /home (ext2), /etc, /tmp ...\n");
         print("  pci             - list PCI devices\n");
         print("  net             - show network card info\n");
         print("  nettest         - ARP test to the QEMU gateway\n");
@@ -474,7 +904,7 @@ void shell_execute(char *line) {
     if (str_eq(line, "info")) {
         print("Simorgh OS\n");
 	print("Release: stability update\n");
-        print("Version 0.5.5\n");
+        print("Version 0.6.0\n");
         print("Architecture: x86\n");
         print("Kernel: Simorgh Kernel\n");
         print("Filesystem: SimorghFS\n");
@@ -498,6 +928,12 @@ void shell_execute(char *line) {
 
     if (str_eq(line, "ls")) {
         fs_list();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "ls -l")) {
+        fs_list_long();
         shell_prompt();
         return;
     }
@@ -661,8 +1097,425 @@ if (r != FS_OK && r != FS_ERR_EXISTS) {
         return;
     }
 
+    if ((str_eq(line, "fstest") || str_eq(line, "vfstest") || str_eq(line, "accounttest") ||
+         str_eq(line, "permtest") || str_eq(line, "ext2fstest") || str_eq(line, "format yes")) && !is_admin()) {
+        print("Permission denied: only admin can run this.\n");
+        shell_prompt();
+        return;
+    }
+
     if (str_eq(line, "fstest")) {
         fs_selftest();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "heap")) {
+        heap_print_info();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "heaptest")) {
+        heap_selftest();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "memtest")) {
+        vmm_selftest();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "bdtest")) {
+        bd_selftest();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "vfstest")) {
+        vfs_selftest();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "proctest")) {
+        proc_selftest();
+        shell_prompt();
+        return;
+    }
+
+    /* ================= accounts, sessions and permissions ================= */
+
+    {
+        static const char *const usage[][2] = {
+            { "useradd",  "Usage: useradd <name>\n" },
+            { "passadd",  "Usage: passadd <name>\n" },
+            { "userdel",  "Usage: userdel <name>\n" },
+            { "sudoadd",  "Usage: sudoadd <name>   (lets the user run sudo)\n" },
+            { "sudodel",  "Usage: sudodel <name>   (takes the sudo right away)\n" },
+            { "login",    "Usage: login <name>\n" },
+            { "sudo",     "Usage: sudo <command>   (runs one command as admin)\n" },
+            { "chmod",    "Usage: chmod <octal mode> <file>      e.g. chmod 640 notes.txt\n" },
+            { "chown",    "Usage: chown <user> <file>            (admin only)\n" },
+        };
+        for (unsigned int u = 0; u < sizeof(usage) / sizeof(usage[0]); u++) {
+            if (str_eq(line, usage[u][0])) { print(usage[u][1]); shell_prompt(); return; }
+        }
+    }
+
+    if (starts_with(line, "useradd ")) {
+        char *name = line + 8;
+        if (!is_admin()) {
+            print("Permission denied: only admin can create users.\n");
+            shell_prompt();
+            return;
+        }
+        int r = users_add(name);
+        if (r == USERS_OK) {
+            print("User '"); print(name); print("' created (uid ");
+            print_dec((unsigned int)users_uid(name));
+            print(").\nSet its password with: passadd "); print(name); print("\n");
+            if (users_save() != USERS_OK) {
+                print("Warning: could not save to disk, the user will be lost at reboot.\n");
+            }
+            initrd_write_passwd();
+            initrd_make_home(name);                 /* /home/<name>, private to the user */
+        } else if (r == USERS_E_NAME) {
+            print("Invalid name. Use 1-16 characters: lowercase letters, digits, '_' or '-', starting with a letter or '_'.\n");
+        } else if (r == USERS_E_EXISTS) {
+            print("That user already exists.\n");
+        } else if (r == USERS_E_RESERVED) {
+            print("That name is reserved.\n");
+        } else if (r == USERS_E_FULL) {
+            print("Too many accounts (maximum "); print_dec(USER_MAX - 1); print(" users).\n");
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "userdel ")) {
+        char *name = line + 8;
+        int busy = str_eq(name, session_user);
+        for (int i = 0; i < su_depth; i++) if (str_eq(name, su_stack[i])) busy = 1;
+        if (!is_admin()) {
+            print("Permission denied: only admin can delete users.\n");
+        } else if (str_eq(name, "admin")) {
+            print("The admin account cannot be deleted.\n");
+        } else if (!users_exists(name)) {
+            print("No such user: "); print(name); print("\n");
+        } else if (busy) {
+            print("That user is logged in. Log out first.\n");
+        } else {
+            users_delete(name);
+            if (users_save() != USERS_OK) print("Warning: could not save to disk, the user may come back at reboot.\n");
+            initrd_write_passwd();
+            char home[VFS_PATH_MAX] = "/home/";
+            unsigned int n = 6;
+            for (const char *q = name; *q && n < sizeof(home) - 1; q++) home[n++] = *q;
+            home[n] = '\0';
+            if (vfs_rmdir(home) == 0) {
+                print("User deleted.\n");
+            } else {
+                print("User deleted. Their home "); print(home); print(" still has files: remove them yourself.\n");
+            }
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "sudoadd ") || starts_with(line, "sudodel ")) {
+        char *name = line + 8;
+        int give = (line[4] == 'a');
+        if (!is_admin()) {
+            print("Permission denied: only admin can change who may use sudo.\n");
+        } else {
+            int r = users_set_sudo(name, give);
+            if (r == USERS_E_NOUSER) {
+                print("No such user: "); print(name); print("\n");
+            } else if (r == USERS_E_ADMIN) {
+                print("admin can always use sudo.\n");
+            } else {
+                if (users_save() != USERS_OK) print("Warning: could not save to disk.\n");
+                initrd_write_passwd();
+                print(give ? "User may now use sudo.\n" : "User may no longer use sudo.\n");
+            }
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "passadd ") || str_eq(line, "passwd")) {
+        char *name = str_eq(line, "passwd") ? session_user : line + 8;
+        if (!is_admin() && !str_eq(name, session_user)) {
+            print("Permission denied: you can only change your own password.\n");
+            shell_prompt();
+            return;
+        }
+        if (!users_exists(name)) {
+            print("No such user: "); print(name);
+            print(". Create it first with: useradd "); print(name); print("\n");
+            shell_prompt();
+            return;
+        }
+        if (!is_admin() && users_has_password(name)) {
+            pw_ask(4, name, "Current password");        /* nobody changes a password without knowing the old one */
+        } else {
+            pw_start(name);           /* the prompt comes back when the password is done */
+        }
+        return;
+    }
+
+    if (starts_with(line, "login ")) {
+        char *name = line + 6;
+        if (sudo_active) {
+            print("login cannot run under sudo.\n");
+            shell_prompt();
+            return;
+        }
+        if (!users_exists(name) || !users_has_password(name)) {
+            /* same message for "no such user" and "no password", so it does not leak which */
+            delay_1s();
+            print("Login incorrect.\n");
+            shell_prompt();
+            return;
+        }
+        pw_start_login(name);     /* the prompt comes back when the password is done */
+        return;
+    }
+
+    if (str_eq(line, "logout")) {
+        if (sudo_active) {
+            print("logout cannot run under sudo.\n");
+        } else if (su_depth > 0) {
+            set_session(su_stack[--su_depth]);          /* leave the su session, back to who you were */
+            print("Back to "); print(session_user); print(".\n");
+        } else if (!users_has_password("admin")) {
+            if (is_admin()) {
+                print("You are already the admin session.\n");
+            } else {
+                print("Logged out "); print(session_user); print(".\n");
+                set_session("admin");                    /* live system without an admin password: nothing to protect */
+            }
+        } else {
+            print("Logged out "); print(session_user); print(".\n");
+            locked = 1;                                  /* the console goes back to the login prompt */
+            copy_name(session_user, "");
+            session_uid = 65534; current->uid = current->gid = 65534;
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "su") || starts_with(line, "su ")) {
+        const char *target = line[2] ? line + 3 : "admin";
+        if (sudo_active) {
+            print("su cannot run under sudo.\n");
+        } else if (!users_exists(target)) {
+            print("su: user '"); print(target); print("' does not exist.\n");
+        } else if (str_eq(target, session_user)) {
+            print("You are already "); print(target); print(".\n");
+        } else if (su_depth >= SU_DEPTH) {
+            print("su: too many nested sessions. Use logout first.\n");
+        } else if (is_admin() || (str_eq(target, "admin") && !users_has_password("admin"))) {
+            copy_name(su_stack[su_depth++], session_user);    /* admin needs no password; neither does an admin with none set */
+            set_session(target);
+            print("Switched to "); print(session_user); print(". 'logout' takes you back.\n");
+        } else if (!users_has_password(target)) {
+            delay_1s();
+            print("su: Authentication failure.\n");
+        } else {
+            pw_ask(6, target, "Password");
+            return;
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "sudo ")) {
+        char *cmd = line + 5;
+        while (*cmd == ' ') cmd++;
+        if (!*cmd) {
+            print("Usage: sudo <command>   (runs one command as admin)\n");
+        } else if (sudo_active || is_session_command(cmd)) {
+            print("sudo: that command cannot run under sudo. Use 'su' to become admin.\n");
+        } else if (is_admin()) {
+            shell_execute(cmd);                          /* already admin: nothing to elevate */
+            return;
+        } else if (!users_can_sudo(session_user)) {
+            print("sudo: "); print(session_user); print(" is not allowed to use sudo. Ask admin to run: sudoadd ");
+            print(session_user); print("\n");
+        } else if (!users_has_password(session_user)) {
+            print("sudo: set your own password first with: passwd\n");
+        } else {
+            int k = 0;
+            while (cmd[k] && k < LINE_MAX) { pw_cmd[k] = cmd[k]; k++; }
+            pw_cmd[k] = '\0';
+            char label[48] = "[sudo] password for ";
+            int n = 20;
+            for (const char *q = session_user; *q && n < 46; q++) label[n++] = *q;
+            label[n] = '\0';
+            pw_ask(5, session_user, label);
+            return;
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "users")) {
+        print("admin     uid 0     sudo (always)");
+        if (is_admin()) print(users_has_password("admin") ? "   password set" : "   NO password (open live system)");
+        print("\n");
+        for (int i = 0; i < users_count(); i++) {
+            const char *nm = users_name(i);
+            print(nm);
+            for (int k = str_len(nm); k < 10; k++) print(" ");
+            print("uid "); print_dec((unsigned int)users_uid(nm));
+            print(users_can_sudo(nm) ? "     sudo" : "          ");
+            if (is_admin()) print(users_has_password(nm) ? "   password set" : "   no password yet");
+            print("\n");
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "id") || starts_with(line, "id ")) {
+        const char *name = line[2] ? line + 3 : session_user;
+        if (!str_eq(name, "admin") && !users_exists(name)) { print("id: no such user\n"); }
+        else print_id(name);
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "chmod ")) {
+        char *rest = line + 6;
+        char *m = tok(&rest), *path = tok(&rest);
+        unsigned int mode;
+        if (!m || !path || !parse_octal(m, &mode)) {
+            print("Usage: chmod <octal mode> <file>      e.g. chmod 640 notes.txt\n");
+        } else if (has_slash(path)) {
+            int r = vfs_chmod(path, mode);
+            if (r < 0) { print("chmod: "); print_errno(r); }
+        } else {
+            int r = fs_chmod(path, mode);
+            if (r != FS_OK) print_fs_error(r);
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "chown ")) {
+        char *rest = line + 6;
+        char *who = tok(&rest), *path = tok(&rest);
+        int uid = who ? resolve_uid(who) : -1;
+        if (!who || !path) {
+            print("Usage: chown <user> <file>            (admin only)\n");
+        } else if (uid < 0) {
+            print("chown: unknown user\n");
+        } else if (has_slash(path)) {
+            int r = vfs_chown(path, uid, uid);
+            if (r < 0) { print("chown: "); print_errno(r); }
+        } else {
+            int r = fs_chown(path, (unsigned int)uid);
+            if (r != FS_OK) print_fs_error(r);
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "umask") || starts_with(line, "umask ")) {
+        if (line[5]) {
+            unsigned int m;
+            if (parse_octal(line + 6, &m)) current->umask = (int)(m & 0777);
+            else print("Usage: umask <octal>     e.g. umask 077\n");
+        } else {
+            print_octal4((unsigned int)current->umask); print("\n");
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "vls") || starts_with(line, "vls ")) {
+        vfs_long_list(line[3] ? line + 4 : "/");
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "ext2fstest")) {
+        ext2_fstest();
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "vcat ")) {                    /* print a file from the VFS (/home/..., /etc/...) */
+        int fd = vfs_open(line + 5, O_RDONLY);
+        if (fd < 0) { print("vcat: "); print_errno(fd); }
+        else {
+            char buf[129];
+            int n;
+            while ((n = vfs_read(fd, buf, 128)) > 0) { buf[n] = '\0'; print(buf); }
+            if (n < 0) { print("vcat: "); print_errno(n); }
+            vfs_close(fd);
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "vwrite ")) {                  /* vwrite <path> <text>: create or replace a file */
+        char *rest = line + 7;
+        char *path = tok(&rest);
+        if (!path || !*rest) {
+            print("Usage: vwrite <path> <text>      e.g. vwrite /home/alice/note.txt hello\n");
+        } else {
+            int fd = vfs_open_mode(path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+            if (fd < 0) { print("vwrite: "); print_errno(fd); }
+            else {
+                int n = vfs_write(fd, rest, (unsigned int)str_len(rest));
+                if (n < 0) { print("vwrite: "); print_errno(n); } else print("File written.\n");
+                vfs_close(fd);
+            }
+        }
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "vmkdir ")) {
+        int r = vfs_mkdir(line + 7);
+        if (r < 0) { print("vmkdir: "); print_errno(r); } else print("Directory created.\n");
+        shell_prompt();
+        return;
+    }
+
+    if (starts_with(line, "vrm ")) {                     /* delete a file or an empty directory */
+        int r = vfs_unlink(line + 4);
+        if (r == -21) r = vfs_rmdir(line + 4);           /* -EISDIR */
+        if (r < 0) { print("vrm: "); print_errno(r); } else print("Removed.\n");
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "ext2test")) {
+        ext2_test();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "permtest")) {
+        perm_selftest();
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "whoami")) {
+        print(session_user);
+        print("\n");
+        shell_prompt();
+        return;
+    }
+
+    if (str_eq(line, "accounttest")) {
+        users_selftest();
         shell_prompt();
         return;
     }
@@ -687,6 +1540,11 @@ if (r != FS_OK && r != FS_ERR_EXISTS) {
     if (str_eq(line, "reboot")) {
         print("Rebooting...\n");
         do_reboot();
+        return;
+    }
+
+    if (run_program(line)) {
+        shell_prompt();
         return;
     }
 

@@ -1,0 +1,5 @@
+lwext4 (gkostka/lwext4) commit b2d8fe025940cf4091fc40334aedd64d56034cdc, vendored for Simorgh OS
+
+Not included: src/ext4_extent.c and src/ext4_xattr.c. They are GPLv2 licensed and only needed for
+ext4 extents and extended attributes, which are switched off here. The files that are included carry
+their own BSD-style license notices.

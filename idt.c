@@ -1,11 +1,4 @@
 #include "idt.h"
-extern void print(const char *str);
-
-void isr_handler_c(void) {
-    print("Exception caught! System halted.\n");
-    while (1) {
-    }
-}
 struct idt_entry {
     unsigned short base_low;
     unsigned short sel;
@@ -23,7 +16,8 @@ struct idt_entry idt[256];
 struct idt_ptr idtp;
 
 extern void idt_load(unsigned int);
-extern void isr0(void);
+extern unsigned int isr_stub_table[48];
+extern void isr128(void);
 extern void isr33(void);
 
 static inline void outb(unsigned short port, unsigned char val) {
@@ -49,8 +43,8 @@ void pic_remap(void) {
     outb(0xA1, 0x01);
     outb(0x21, 0x0);
     outb(0xA1, 0x0);
-    outb(0x21, 0xFD);
-    outb(0xA1, 0xFF);
+    outb(0x21, 0xF9);        /* IRQ 1 keyboard, IRQ 2 cascade */
+    outb(0xA1, 0xFE);        /* IRQ 8 real-time clock */
 }
 
 void idt_init(void) {
@@ -61,8 +55,10 @@ void idt_init(void) {
         idt_set_gate(i, 0, 0, 0);
     }
 
-    idt_set_gate(0, (unsigned int)isr0, 0x08, 0x8E);
-    idt_set_gate(33, (unsigned int)isr33, 0x08, 0x8E);
+    for (int i = 0; i < 48; i++) {
+        idt_set_gate(i, isr_stub_table[i], 0x08, 0x8E);      /* CPU exceptions and hardware interrupts */
+    }
+    idt_set_gate(0x80, (unsigned int)isr128, 0x08, 0xEE);    /* system call, callable from ring 3 */
 
     pic_remap();
 

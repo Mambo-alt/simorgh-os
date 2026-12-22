@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0 - 2026-12-22
+
+### Added
+- Paging, a kernel heap, user-mode processes with system calls, and a virtual file system.
+- Users with hashed passwords, a password-protected `admin`, `su`, `sudo`, `passwd`, file ownership and permissions.
+- ext2 support through lwext4: a second disk is mounted on `/home`.
+
+### Changed
+- Kernel size limit raised to 640 sectors (320 KiB).
+- A rebuild keeps the data on the disk image.
+
 ## 0.5.5 - 2026-11-09
 
 ### Added
