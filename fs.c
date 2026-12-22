@@ -1135,3 +1135,245 @@ void fs_selftest(void) {
 
     print("Self-test complete.\n");
 }
+
+/* ---------- SimorghFS as a VFS file system (mounted on /sfs) ---------- */
+#include "vfs.h"
+#include "kerrno.h"
+
+#define SFS_MAX_BYTES (MAX_FILE_SECTORS * 512)
+
+static vnode_t sfs_nodes[MAX_FILES + 1];      /* [0] = top directory, [i + 1] = files[i] */
+static mount_t *sfs_mnt = 0;
+static unsigned char sfs_buf[SFS_MAX_BYTES];  /* whole-file buffer (files are at most 8KB) */
+static const vnode_ops_t sfs_ops;
+
+static int sfs_idx(vnode_t *v) { return (int)(v - sfs_nodes) - 1; }   /* -1 = top directory */
+
+static unsigned char sfs_pbyte(vnode_t *dir) {
+    int i = sfs_idx(dir);
+    return i < 0 ? FS_ROOT : (unsigned char)i;
+}
+
+static vnode_t *sfs_node(int i) {
+    vnode_t *v = &sfs_nodes[i + 1];
+    v->ops = &sfs_ops;
+    v->mount = sfs_mnt;
+    v->ino = 0x20000u + (unsigned int)(i + 1);
+    if (i < 0) {
+        v->type = VFS_DIR; v->size = 0; v->mode = 01777; v->uid = 0; v->gid = 0;
+    } else {
+        v->type = files[i].type == FS_TYPE_DIR ? VFS_DIR : VFS_FILE;
+        v->size = files[i].size;
+        v->mode = entry_mode(i);
+        v->uid = entry_uid(i);
+        v->gid = entry_uid(i);
+    }
+    return v;
+}
+
+static int sfs_load(int i, unsigned int *size) {
+    unsigned int total = files[i].size;
+    unsigned int base = file_lba(i, files[i].slot);
+    unsigned int done = 0, crc = CRC_INIT;
+    unsigned char sec[512];
+    for (unsigned int s = 0; done < total; s++) {
+        unsigned int chunk = total - done;
+        if (chunk > 512) chunk = 512;
+        if (ata_read_sector(base + s, sec) != 0) return -EIO;
+        crc = crc_update(crc, sec, chunk);
+        for (unsigned int j = 0; j < chunk; j++) sfs_buf[done + j] = sec[j];
+        done += chunk;
+    }
+    if (~crc != files[i].crc) return -EIO;
+    *size = total;
+    return 0;
+}
+
+/* copy-on-write, same as fs_write but without cwd and permission checks (the VFS did them) */
+static int sfs_store(int i, const unsigned char *data, unsigned int size) {
+    int new_slot = 1 - (int)files[i].slot;
+    unsigned int base = file_lba(i, new_slot);
+    unsigned int written = 0, crc = CRC_INIT;
+    unsigned char sec[512];
+    while (written < size) {
+        unsigned int chunk = size - written;
+        if (chunk > 512) chunk = 512;
+        for (unsigned int j = 0; j < 512; j++) sec[j] = (j < chunk) ? data[written + j] : 0;
+        crc = crc_update(crc, sec, chunk);
+        if (disk_write(base + written / 512, sec) != 0) return -EIO;
+        written += chunk;
+    }
+    snapshot();
+    files[i].slot = (unsigned char)new_slot;
+    files[i].size = size;
+    files[i].crc = ~crc;
+    if (fs_commit() != 0) { rollback(); return -EIO; }
+    return 0;
+}
+
+static int sfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
+    unsigned char p = sfs_pbyte(dir);
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (files[i].used && files[i].parent == p && str_eq(files[i].name, name)) {
+            *out = sfs_node(i);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+static int sfs_create(vnode_t *dir, const char *name, int type, vnode_t **out) {
+    if (fs_state != FS_STATE_OK) return -EIO;
+    if (type != VFS_FILE && type != VFS_DIR) return -EINVAL;
+    if (str_len(name) >= MAX_FILENAME) return -ENAMETOOLONG;
+    if (!name_valid(name)) return -EINVAL;
+    unsigned char p = sfs_pbyte(dir);
+    for (int i = 0; i < MAX_FILES; i++)
+        if (files[i].used && files[i].parent == p && str_eq(files[i].name, name)) return -EEXIST;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (!files[i].used) {
+            snapshot();
+            files[i].used = 1;
+            files[i].type = (type == VFS_DIR) ? FS_TYPE_DIR : FS_TYPE_FILE;
+            files[i].parent = p;
+            str_copy(files[i].name, name);
+            files[i].slot = 0;
+            files[i].size = 0;
+            files[i].crc = 0;
+            set_new_owner(i, type == VFS_DIR ? 0777 : 0666);
+            if (fs_commit() != 0) { rollback(); return -EIO; }
+            *out = sfs_node(i);
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+static int sfs_unlink(vnode_t *dir, const char *name) {
+    if (fs_state != FS_STATE_OK) return -EIO;
+    unsigned char p = sfs_pbyte(dir);
+    int idx = -1;
+    for (int i = 0; i < MAX_FILES; i++)
+        if (files[i].used && files[i].parent == p && str_eq(files[i].name, name)) { idx = i; break; }
+    if (idx < 0) return -ENOENT;
+    if (files[idx].type == FS_TYPE_DIR)
+        for (int i = 0; i < MAX_FILES; i++)
+            if (files[i].used && files[i].parent == (unsigned char)idx) return -ENOTEMPTY;
+    snapshot();
+    files[idx].used = 0;
+    files[idx].name[0] = '\0';
+    files[idx].size = 0;
+    files[idx].crc = 0;
+    files[idx].slot = 0;
+    if (fs_commit() != 0) { rollback(); return -EIO; }
+    return 0;
+}
+
+static int sfs_read_op(vnode_t *v, unsigned int off, void *buf, unsigned int n) {
+    int i = sfs_idx(v);
+    if (i < 0 || !files[i].used) return -ENOENT;
+    if (fs_state != FS_STATE_OK) return -EIO;
+    unsigned int size;
+    int r = sfs_load(i, &size);
+    if (r < 0) return r;
+    if (off >= size) return 0;
+    if (n > size - off) n = size - off;
+    for (unsigned int k = 0; k < n; k++) ((unsigned char *)buf)[k] = sfs_buf[off + k];
+    return (int)n;
+}
+
+static int sfs_write_op(vnode_t *v, unsigned int off, const void *buf, unsigned int n) {
+    int i = sfs_idx(v);
+    if (i < 0 || !files[i].used) return -ENOENT;
+    if (fs_state != FS_STATE_OK) return -EIO;
+    if (off > SFS_MAX_BYTES || n > SFS_MAX_BYTES - off) return -EFBIG;
+    unsigned int size;
+    int r = sfs_load(i, &size);
+    if (r < 0) return r;
+    for (unsigned int k = size; k < off; k++) sfs_buf[k] = 0;
+    for (unsigned int k = 0; k < n; k++) sfs_buf[off + k] = ((const unsigned char *)buf)[k];
+    unsigned int newsize = (off + n > size) ? off + n : size;
+    r = sfs_store(i, sfs_buf, newsize);
+    if (r < 0) return r;
+    v->size = files[i].size;
+    return (int)n;
+}
+
+static int sfs_truncate_op(vnode_t *v, unsigned int size) {
+    int i = sfs_idx(v);
+    if (i < 0 || !files[i].used) return -ENOENT;
+    if (fs_state != FS_STATE_OK) return -EIO;
+    if (size > SFS_MAX_BYTES) return -EFBIG;
+    unsigned int cur;
+    int r = sfs_load(i, &cur);
+    if (r < 0) return r;
+    for (unsigned int k = cur; k < size; k++) sfs_buf[k] = 0;
+    r = sfs_store(i, sfs_buf, size);
+    if (r < 0) return r;
+    v->size = files[i].size;
+    return 0;
+}
+
+static int sfs_readdir_op(vnode_t *dir, unsigned int index, vfs_dirent_t *out) {
+    unsigned char p = sfs_pbyte(dir);
+    unsigned int k = 0;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (files[i].used && files[i].parent == p) {
+            if (k == index) {
+                str_copy(out->name, files[i].name);
+                out->ino = 0x20000u + (unsigned int)(i + 1);
+                out->type = files[i].type == FS_TYPE_DIR ? VFS_DIR : VFS_FILE;
+                return 0;
+            }
+            k++;
+        }
+    }
+    return 1;
+}
+
+static void sfs_release_op(vnode_t *v) { (void)v; }
+
+static int sfs_setattr_op(vnode_t *v) {
+    int i = sfs_idx(v);
+    if (i < 0) return 0;
+    if (!files[i].used) return -ENOENT;
+    snapshot();
+    files[i].mode = (unsigned short)(0x8000u | (v->mode & 0777u));
+    files[i].uid = (unsigned short)v->uid;
+    if (fs_commit() != 0) { rollback(); return -EIO; }
+    return 0;
+}
+
+static const vnode_ops_t sfs_ops = {
+    .lookup   = sfs_lookup,
+    .create   = sfs_create,
+    .unlink   = sfs_unlink,
+    .read     = sfs_read_op,
+    .write    = sfs_write_op,
+    .truncate = sfs_truncate_op,
+    .readdir  = sfs_readdir_op,
+    .release  = sfs_release_op,
+    .setattr  = sfs_setattr_op,
+};
+
+static int sfs_mount_fs(mount_t *m) {
+    if (fs_state != FS_STATE_OK) return -EIO;
+    sfs_mnt = m;
+    m->root = sfs_node(-1);
+    return 0;
+}
+
+static void sfs_unmount_fs(mount_t *m) { (void)m; sfs_mnt = 0; }
+
+static const fs_type_t sfs_type = {
+    .name = "sfs",
+    .mount = sfs_mount_fs,
+    .unmount = sfs_unmount_fs,
+};
+
+/* boot: register SimorghFS with the VFS and put it on /sfs (call after fs_init and vfs_init) */
+int sfsvfs_init(void) {
+    vfs_register_fs(&sfs_type);
+    vfs_mkdir("/sfs");                 /* already there is fine */
+    return vfs_mount("/sfs", "sfs");
+}

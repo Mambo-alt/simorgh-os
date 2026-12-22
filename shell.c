@@ -637,6 +637,7 @@ void shell_prompt(void) {
 
 void shell_init(void) {
     fs_init();
+    { extern int sfsvfs_init(void); sfsvfs_init(); }
     line_len       = 0;
     line_cursor    = 0;
     history_count  = 0;
@@ -1454,8 +1455,10 @@ if (r != FS_OK && r != FS_ERR_EXISTS) {
         else {
             char buf[129];
             int n;
-            while ((n = vfs_read(fd, buf, 128)) > 0) { buf[n] = '\0'; print(buf); }
+            char last = '\n';
+            while ((n = vfs_read(fd, buf, 128)) > 0) { buf[n] = '\0'; print(buf); last = buf[n - 1]; }
             if (n < 0) { print("vcat: "); print_errno(n); }
+            else if (last != '\n') print("\n");
             vfs_close(fd);
         }
         shell_prompt();
