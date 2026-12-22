@@ -8,6 +8,7 @@
 #include "heap.h"
 #include "vmm.h"
 #include "vfs.h"
+#include "kerrno.h"
 #include "proc.h"
 #include "initrd.h"
 #include "users.h"
@@ -618,16 +619,49 @@ static void print_fs_error(int code) {
     print("Error: filesystem error.\n");
 }
 
+/* current directory of the shell; every path goes through shell_abspath() before it reaches the VFS */
+static char shell_cwd[VFS_PATH_MAX] = "/";
+
+static int shell_abspath(const char *in, char *out) {
+    char tmp[VFS_PATH_MAX * 2];
+    unsigned int n = 0;
+    if (in[0] != '/') {
+        for (const char *q = shell_cwd; *q && n < VFS_PATH_MAX - 1; q++) tmp[n++] = *q;
+        tmp[n++] = '/';
+    }
+    for (const char *q = in; *q && n < sizeof(tmp) - 1; q++) tmp[n++] = *q;
+    tmp[n] = '\0';
+
+    unsigned int o = 1, i = 0;
+    out[0] = '/';
+    while (tmp[i]) {
+        while (tmp[i] == '/') i++;
+        if (!tmp[i]) break;
+        unsigned int st = i;
+        while (tmp[i] && tmp[i] != '/') i++;
+        unsigned int len = i - st;
+        if (len == 1 && tmp[st] == '.') continue;
+        if (len == 2 && tmp[st] == '.' && tmp[st + 1] == '.') {
+            while (o > 1 && out[o - 1] != '/') o--;
+            if (o > 1) o--;
+            continue;
+        }
+        if (o + 1 + len >= VFS_PATH_MAX) return -ENAMETOOLONG;
+        if (o > 1) out[o++] = '/';
+        for (unsigned int k = 0; k < len; k++) out[o++] = tmp[st + k];
+    }
+    out[o] = '\0';
+    return 0;
+}
+
 void shell_prompt(void) {
     if (quiet) return;
     if (locked) {
         print("simorgh login: ");
     } else {
-        char path[128];
-        fs_pwd(path, sizeof(path));
         print(session_user);
         print("@simorgh:");
-        print(path);
+        print(shell_cwd);
         print("> ");
     }
     set_input_boundary();
@@ -820,6 +854,23 @@ static void vfs_long_list(const char *dir) {
     vfs_close(fd);
 }
 
+/* plain ls: names only, directories end with / ; "." and ".." are hidden */
+static void vfs_short_list(const char *dir) {
+    int fd = vfs_open(dir, O_RDONLY);
+    if (fd < 0) { print("ls: "); print_errno(fd); return; }
+    vfs_dirent_t de;
+    int shown = 0;
+    for (unsigned int i = 0; vfs_readdir(fd, i, &de) == 0; i++) {
+        if (str_eq(de.name, ".") || str_eq(de.name, "..")) continue;
+        print(de.name);
+        if (de.type == VFS_DIR) print("/");
+        print("  ");
+        shown++;
+    }
+    if (shown) print("\n"); else print("(empty)\n");
+    vfs_close(fd);
+}
+
 static int is_session_command(const char *c) {    /* things that change who you are: not allowed inside sudo */
     return str_eq(c, "su") || starts_with(c, "su ") || starts_with(c, "login") ||
            str_eq(c, "logout") || starts_with(c, "sudo");
@@ -927,22 +978,21 @@ void shell_execute(char *line) {
         return;
     }
 
-    if (str_eq(line, "ls")) {
-        fs_list();
-        shell_prompt();
-        return;
-    }
-
-    if (str_eq(line, "ls -l")) {
-        fs_list_long();
+    if (str_eq(line, "ls") || starts_with(line, "ls ")) {
+        const char *arg = shell_cwd;
+        char full[VFS_PATH_MAX];
+        int longfmt = 0;
+        const char *a = line + 2;
+        while (*a == ' ') a++;
+        if (starts_with(a, "-l")) { longfmt = 1; a += 2; while (*a == ' ') a++; }
+        if (*a && shell_abspath(a, full) == 0) arg = full;
+        if (longfmt) vfs_long_list(arg); else vfs_short_list(arg);
         shell_prompt();
         return;
     }
 
     if (str_eq(line, "pwd")) {
-        char path[128];
-        fs_pwd(path, sizeof(path));
-        print(path);
+        print(shell_cwd);
         print("\n");
         shell_prompt();
         return;
@@ -957,16 +1007,18 @@ if (str_eq(line, "cat") || str_eq(line, "write") || str_eq(line, "rm") ||
     }
 
     if (starts_with(line, "cat ")) {
-        char *filename = line + 4;
-        static unsigned char buf[MAX_FILE_SECTORS * 512 + 1];
-        unsigned int size;
-        int r = fs_read(filename, buf, MAX_FILE_SECTORS * 512, &size);
-        if (r == FS_OK) {
-            buf[size] = 0;
-            print((char*)buf);
-            if (size == 0 || buf[size - 1] != '\n') print("\n");
-        } else {
-            print_fs_error(r);
+        char full[VFS_PATH_MAX];
+        int r = shell_abspath(line + 4, full);
+        int fd = (r == 0) ? vfs_open(full, O_RDONLY) : r;
+        if (fd < 0) { print("cat: "); print_errno(fd); }
+        else {
+            char buf[129];
+            int n;
+            char last = '\n';
+            while ((n = vfs_read(fd, buf, 128)) > 0) { buf[n] = '\0'; print(buf); last = buf[n - 1]; }
+            if (n < 0) { print("cat: "); print_errno(n); }
+            else if (last != '\n') print("\n");
+            vfs_close(fd);
         }
         shell_prompt();
         return;
@@ -980,18 +1032,16 @@ if (str_eq(line, "cat") || str_eq(line, "write") || str_eq(line, "rm") ||
             print("Error: invalid argument.\n");
         } else {
             rest[i] = '\0';
-            char *filename = rest;
             char *content = rest + i + 1;
-            int r = fs_create(filename);
-if (r != FS_OK && r != FS_ERR_EXISTS) {
-                print_fs_error(r);
-            } else {
-                r = fs_write(filename, (unsigned char*)content, str_len(content));
-                if (r == FS_OK) {
-                    print("File written.\n");
-                } else {
-                    print_fs_error(r);
-                }
+            char full[VFS_PATH_MAX];
+            int r = shell_abspath(rest, full);
+            int fd = (r == 0) ? vfs_open(full, O_WRONLY | O_CREAT | O_TRUNC) : r;
+            if (fd < 0) { print("write: "); print_errno(fd); }
+            else {
+                int n = vfs_write(fd, content, (unsigned int)str_len(content));
+                if (n < 0) { print("write: "); print_errno(n); }
+                else print("File written.\n");
+                vfs_close(fd);
             }
         }
         shell_prompt();
@@ -1023,10 +1073,18 @@ if (r != FS_OK && r != FS_ERR_EXISTS) {
     }
 
     if (starts_with(line, "cd ")) {
-        char *dirname = line + 3;
-        int r = fs_chdir(dirname);
-        if (r != FS_OK) {
-            print_fs_error(r);
+        char full[VFS_PATH_MAX];
+        vfs_stat_t st;
+        int r = shell_abspath(line + 3, full);
+        if (r == 0) r = vfs_stat(full, &st);
+        if (r == 0 && st.type != VFS_DIR) r = -ENOTDIR;
+        if (r == 0) r = vfs_access(full, VFS_X);
+        if (r < 0) {
+            print("cd: "); print_errno(r);
+        } else {
+            unsigned int k = 0;
+            while (full[k]) { shell_cwd[k] = full[k]; k++; }
+            shell_cwd[k] = '\0';
         }
         shell_prompt();
         return;
