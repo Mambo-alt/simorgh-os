@@ -497,6 +497,32 @@ static int remove_entry(const char *path, int want_dir) {
 int vfs_unlink(const char *path) { return remove_entry(path, 0); }
 int vfs_rmdir(const char *path)  { return remove_entry(path, 1); }
 
+int vfs_rename(const char *oldpath, const char *newpath) {
+    vnode_t *odir, *ndir, *v, *t;
+    char oname[VFS_NAME_MAX], nname[VFS_NAME_MAX];
+    int r = walk(oldpath, 1, &odir, oname);
+    if (r < 0) return r;
+    r = walk(newpath, 1, &ndir, nname);
+    if (r < 0) return r;
+    if (oname[0] == '\0' || nname[0] == '\0') return -EBUSY;      /* "/" */
+    if (!name_ok(oname) || !name_ok(nname)) return -EINVAL;
+    r = lookup(odir, oname, &v);
+    if (r < 0) return r;
+    if (v == v->mount->root) return -EBUSY;                      /* a mount point */
+    if (odir->mount != ndir->mount) return -EXDEV;               /* only inside one file system */
+    if (!odir->ops->rename) return -ENOSYS;
+    if (lookup(ndir, nname, &t) == 0) return -EEXIST;            /* no overwrite for now */
+
+    r = vfs_permit(odir, VFS_W | VFS_X);
+    if (r < 0) return r;
+    r = vfs_permit(ndir, VFS_W | VFS_X);
+    if (r < 0) return r;
+    if ((odir->mode & VFS_ISVTX) && proc_uid() != 0 &&
+        proc_uid() != v->uid && proc_uid() != odir->uid) return -EACCES;
+
+    return odir->ops->rename(odir, oname, ndir, nname);
+}
+
 int vfs_chmod(const char *path, unsigned int mode) {
     vnode_t *v;
     int r = walk(path, 0, &v, 0);

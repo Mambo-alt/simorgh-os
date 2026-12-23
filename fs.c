@@ -1344,10 +1344,39 @@ static int sfs_setattr_op(vnode_t *v) {
     return 0;
 }
 
+static int sfs_rename(vnode_t *odir, const char *oname, vnode_t *ndir, const char *nname) {
+    if (fs_state != FS_STATE_OK) return -EIO;
+    if (str_len(nname) >= MAX_FILENAME) return -ENAMETOOLONG;
+    if (!name_valid(nname)) return -EINVAL;
+    unsigned char op = sfs_pbyte(odir), np = sfs_pbyte(ndir);
+    int idx = -1;
+    for (int i = 0; i < MAX_FILES; i++)
+        if (files[i].used && files[i].parent == op && str_eq(files[i].name, oname)) { idx = i; break; }
+    if (idx < 0) return -ENOENT;
+    for (int i = 0; i < MAX_FILES; i++)
+        if (files[i].used && files[i].parent == np && str_eq(files[i].name, nname)) return -EEXIST;
+
+    /* a directory must not be moved into itself or below itself */
+    if (files[idx].type == FS_TYPE_DIR) {
+        unsigned char p = np;
+        for (int guard = 0; p != FS_ROOT && guard < MAX_FILES; guard++) {
+            if (p == (unsigned char)idx) return -EINVAL;
+            p = files[p].parent;
+        }
+    }
+
+    snapshot();
+    str_copy(files[idx].name, nname);
+    files[idx].parent = np;
+    if (fs_commit() != 0) { rollback(); return -EIO; }
+    return 0;
+}
+
 static const vnode_ops_t sfs_ops = {
     .lookup   = sfs_lookup,
     .create   = sfs_create,
     .unlink   = sfs_unlink,
+    .rename   = sfs_rename,
     .read     = sfs_read_op,
     .write    = sfs_write_op,
     .truncate = sfs_truncate_op,

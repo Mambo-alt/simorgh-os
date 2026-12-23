@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 - 2026-12-24
+
+### Added
+- `vfs_rename` in the VFS, with rename support in tmpfs and SimorghFS (`/sfs`).
+- Shell: `mkdir`, `rm` and `mv` now work on the VFS (relative paths, `.` and `..`).
+- Readable error messages for busy, cross-device, invalid argument and unsupported operations.
+
 ## 0.6.0 - 2026-12-22
 
 ### Added

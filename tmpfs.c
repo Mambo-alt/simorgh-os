@@ -96,6 +96,33 @@ static int tmpfs_unlink(vnode_t *dir, const char *name) {
     return -ENOENT;
 }
 
+static int tmpfs_rename(vnode_t *odir, const char *oname, vnode_t *ndir, const char *nname) {
+    tnode_t *od = (tnode_t *)odir, *nd = (tnode_t *)ndir;
+    tdirent_t *prev = 0, *e;
+    for (e = od->head; e; prev = e, e = e->next)
+        if (str_eq(e->name, oname)) break;
+    if (!e) return -ENOENT;
+
+    /* a directory must not be moved into itself or below itself */
+    if (e->node->v.type == VFS_DIR) {
+        for (tnode_t *p = nd; p; p = p->parent)
+            if (p == e->node) return -EINVAL;
+    }
+
+    if (od == nd) {                       /* same directory: just rename */
+        str_copy(e->name, nname);
+        return 0;
+    }
+    if (prev) prev->next = e->next; else od->head = e->next;
+    e->next = 0;
+    str_copy(e->name, nname);
+    tdirent_t *last = nd->head;
+    if (!last) nd->head = e;
+    else { while (last->next) last = last->next; last->next = e; }
+    e->node->parent = nd;
+    return 0;
+}
+
 /* make sure the data buffer holds at least `need` bytes */
 static int ensure_cap(tnode_t *t, unsigned int need) {
     if (need > TMPFS_MAX_FILE) return -EFBIG;
@@ -163,6 +190,7 @@ static const vnode_ops_t tmpfs_ops = {
     .lookup   = tmpfs_lookup,
     .create   = tmpfs_create,
     .unlink   = tmpfs_unlink,
+    .rename   = tmpfs_rename,
     .read     = tmpfs_read,
     .write    = tmpfs_write,
     .truncate = tmpfs_truncate,

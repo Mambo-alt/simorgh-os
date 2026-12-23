@@ -62,6 +62,7 @@ typedef struct vnode_ops {
     int  (*lookup)(struct vnode *dir, const char *name, struct vnode **out);
     int  (*create)(struct vnode *dir, const char *name, int type, struct vnode **out);
     int  (*unlink)(struct vnode *dir, const char *name);   /* file or empty dir */
+    int  (*rename)(struct vnode *odir, const char *oname, struct vnode *ndir, const char *nname);   /* optional */
     int  (*read)(struct vnode *v, unsigned int off, void *buf, unsigned int n);
     int  (*write)(struct vnode *v, unsigned int off, const void *buf, unsigned int n);
     int  (*truncate)(struct vnode *v, unsigned int size);
@@ -130,6 +131,7 @@ int  vfs_chown(const char *path, int uid, int gid);           /* root only; -1 =
 int  vfs_access(const char *path, int want);                  /* 0 or -errno; want = VFS_R|VFS_W|VFS_X, 0 = exists */
 int  vfs_permit(vnode_t *v, int want);                        /* 0 or -EACCES for the current process */
 int  vfs_unlink(const char *path);
+int  vfs_rename(const char *oldpath, const char *newpath);
 int  vfs_rmdir(const char *path);
 int  vfs_readdir(int fd, unsigned int index, vfs_dirent_t *out);
 int  vfs_dup(int fd);

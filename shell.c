@@ -791,6 +791,10 @@ static void print_errno(int r) {
         case 2:  print("No such file or directory"); break;
         case 13: print("Permission denied"); break;
         case 17: print("File exists"); break;
+        case 16: print("Device or resource busy"); break;
+        case 18: print("Cross-device move not supported"); break;
+        case 22: print("Invalid argument"); break;
+        case 38: print("Not supported by this file system"); break;
         case 20: print("Not a directory"); break;
         case 21: print("Is a directory"); break;
         case 39: print("Directory not empty"); break;
@@ -956,7 +960,7 @@ void shell_execute(char *line) {
     if (str_eq(line, "info")) {
         print("Simorgh OS\n");
 	print("Release: stability update\n");
-        print("Version 0.6.0\n");
+        print("Version 0.6.1\n");
         print("Architecture: x86\n");
         print("Kernel: Simorgh Kernel\n");
         print("Filesystem: SimorghFS\n");
@@ -1049,25 +1053,23 @@ if (str_eq(line, "cat") || str_eq(line, "write") || str_eq(line, "rm") ||
     }
 
     if (starts_with(line, "rm ")) {
-        char *filename = line + 3;
-        int r = fs_delete(filename);
-        if (r == FS_OK) {
-            print("Deleted.\n");
-        } else {
-            print_fs_error(r);
-        }
+        char full[VFS_PATH_MAX];
+        vfs_stat_t st;
+        int r = shell_abspath(line + 3, full);
+        if (r == 0) r = vfs_stat(full, &st);
+        if (r == 0) r = (st.type == VFS_DIR) ? vfs_rmdir(full) : vfs_unlink(full);
+        if (r < 0) { print("rm: "); print_errno(r); }
+        else print("Deleted.\n");
         shell_prompt();
         return;
     }
 
     if (starts_with(line, "mkdir ")) {
-        char *dirname = line + 6;
-        int r = fs_mkdir(dirname);
-        if (r == FS_OK) {
-            print("Directory created.\n");
-        } else {
-            print_fs_error(r);
-        }
+        char full[VFS_PATH_MAX];
+        int r = shell_abspath(line + 6, full);
+        if (r == 0) r = vfs_mkdir(full);
+        if (r < 0) { print("mkdir: "); print_errno(r); }
+        else print("Directory created.\n");
         shell_prompt();
         return;
     }
@@ -1100,12 +1102,12 @@ if (str_eq(line, "cat") || str_eq(line, "write") || str_eq(line, "rm") ||
             rest[i] = '\0';
             char *src = rest;
             char *dst = rest + i + 1;
-            int r = fs_move(src, dst);
-            if (r == FS_OK) {
-                print("Moved.\n");
-            } else {
-                print_fs_error(r);
-            }
+            char fsrc[VFS_PATH_MAX], fdst[VFS_PATH_MAX];
+            int r = shell_abspath(src, fsrc);
+            if (r == 0) r = shell_abspath(dst, fdst);
+            if (r == 0) r = vfs_rename(fsrc, fdst);
+            if (r < 0) { print("mv: "); print_errno(r); }
+            else print("Moved.\n");
         }
         shell_prompt();
         return;

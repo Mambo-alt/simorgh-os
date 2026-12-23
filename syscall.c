@@ -577,7 +577,7 @@ static int sys_uname(unsigned int ubuf) {
     memset(u, 0, sizeof(u));
     memcpy(u[0], "Simorgh", 8);
     memcpy(u[1], "simorgh", 8);
-    memcpy(u[2], "0.6.0", 6);
+    memcpy(u[2], "0.6.1", 6);
     memcpy(u[3], "#1", 3);
     memcpy(u[4], "i686", 5);
     return copy_out(ubuf, u, sizeof(u));

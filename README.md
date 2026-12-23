@@ -2,7 +2,7 @@
 
 Simorgh OS is a small, from-scratch x86 operating system by Mambo. It boots from a raw disk image, enters 32-bit protected mode, initializes a minimal kernel, and provides an interactive shell with a crash-resistant filesystem and a small network stack.
 
-**Current version: 0.6.0**
+**Current version: 0.6.1**
 
 Simorgh is an experimental project, not a replacement for Linux or Windows. Its goal is to make the path from boot sector to usable system understandable, testable, and gradually more capable.
 

@@ -18,7 +18,7 @@
 
 void kernel_main(void) {
     clear_screen();
-    print("Welcome to the Simorgh 0.6.0!\n");
+    print("Welcome to the Simorgh 0.6.1!\n");
 
     gdt_init();
     keyboard_init();
