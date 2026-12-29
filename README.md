@@ -1,10 +1,72 @@
-# Simorgh OS
+<p align="center">
+  <img src="assets/simorgh-dark.webp" alt="Simorgh OS" width="720">
+</p>
 
-Simorgh OS is a small, from-scratch x86 operating system by Mambo. It boots from a raw disk image, enters 32-bit protected mode, initializes a minimal kernel, and provides an interactive shell with a crash-resistant filesystem and a small network stack.
+<h1 align="center">Simorgh OS</h1>
 
-**Current version: 0.6.1**
+<p align="center">
+  <b>A small x86 operating system, written from scratch.</b><br>
+  Named after the legendary Persian bird. Built in C and Assembly.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.6.1-e8b84a?style=flat-square" alt="version 0.6.1">
+  <img src="https://img.shields.io/badge/arch-x86%20(32--bit)-9a6a1c?style=flat-square" alt="x86 32-bit">
+  <img src="https://img.shields.io/badge/license-GPL--2.0--or--later-555?style=flat-square" alt="GPL-2.0-or-later">
+  <img src="https://img.shields.io/badge/runs%20on-QEMU-333?style=flat-square" alt="QEMU">
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="Simorgh booting in QEMU" width="860">
+</p>
+
+Simorgh OS boots from a raw disk image, enters 32-bit protected mode, starts a minimal kernel, and gives you an interactive shell, a crash-resistant filesystem, users and permissions, ext2 storage, and a small network stack.
 
 Simorgh is an experimental project, not a replacement for Linux or Windows. Its goal is to make the path from boot sector to usable system understandable, testable, and gradually more capable.
+
+## Highlights
+
+- **Boots from a BIOS boot sector** into 32-bit protected mode, with paging and a kernel heap.
+- **User mode (Ring 3)** processes with system calls.
+- **Users and permissions:** hashed passwords, a protected `admin`, `su`, `sudo`, file owners and `chmod`.
+- **Three filesystems under one VFS:** tmpfs, SimorghFS (crash-resistant, written from scratch) and ext2 on `/home` (through [lwext4](https://github.com/gkostka/lwext4)).
+- **Networking:** RTL8139 driver, ARP, IPv4, ICMP, UDP, DNS and DHCP. `get ping google.com` works.
+- **A real shell** with line editing, history, filename completion and scrollback.
+
+## Quick start
+
+You need an `i686-elf` cross-toolchain, NASM, GNU Make, `objcopy` and QEMU (`qemu-system-x86_64`).
+
+```sh
+git clone https://github.com/Mambo-alt/simorgh-os
+cd simorgh-os
+make
+make run
+```
+
+Simorgh starts a live session as `admin`. Type `help` to see the commands.
+
+For files in `/home` that survive reboots, create an ext2 disk once (needs `mkfs.ext2`) and start with it:
+
+```sh
+dd if=/dev/zero of=ext2.img bs=1M count=64
+mkfs.ext2 -b 1024 ext2.img
+make run2
+```
+
+`make` produces `os-image.bin`. A rebuild only rewrites the boot sector and kernel, so users and files are kept; `make fresh` starts from an empty disk. The bootloader can load at most 640 kernel sectors (320 KiB), and the build rejects a larger kernel.
+
+## Try it
+
+```
+get config
+get ping 10.0.2.2
+get ping google.com
+get ip wikipedia.org
+useradd mambo
+passadd mambo
+login mambo
+```
 
 ## Why Simorgh?
 
@@ -12,18 +74,11 @@ I am building Simorgh to understand an operating system by building its layers m
 
 The aim is not to add features as quickly as possible. Each layer should remain understandable, and new features should be built on a stable foundation.
 
-## What's new in 0.6.0
+## What's new
 
-- **Users and permissions**: accounts with hashed passwords, a protected `admin`, `su`, `sudo`, file owners and `chmod`.
-- **ext2**: a second disk is mounted on `/home`, so files there survive reboots (uses [lwext4](https://github.com/gkostka/lwext4)).
-- Kernel size limit of 640 sectors (320 KiB).
-
-## What's new in 0.5.x
-
-- **SimorghFS v3**: a crash-resistant filesystem (copy-on-write, checksummed, atomic commits).
-- **Networking**: PCI scan, RTL8139 driver, ARP, IPv4, ICMP, UDP, DNS and DHCP.
-- **New shell commands**: `get ping`, `get ip`, `get dhcp`, `get config`, `pci`, `net`, `nettest`.
-- The kernel size limit was raised from 32 KiB to 62 KiB (124 sectors).
+- **0.6.1:** `mkdir`, `rm` and `mv` work on the VFS; rename support in tmpfs and SimorghFS; tidier boot messages.
+- **0.6.0:** paging, kernel heap, user-mode processes, VFS, users and permissions, ext2 on `/home`.
+- **0.5.x:** SimorghFS v3, PCI, RTL8139, ARP, IPv4, ICMP, UDP, DNS and DHCP.
 
 See [CHANGELOG.md](CHANGELOG.md) for details.
 
@@ -33,35 +88,22 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
 2. `kernel_entry.asm` clears the kernel's `.bss` section and calls `kernel_main()`.
 3. The kernel initializes VGA text output, the keyboard, the interrupt table, a polled timer, the PCI bus, the network card (if present), and the shell.
 4. Keyboard interrupts add key events to a queue. The main loop consumes those events and passes them to the shell.
-5. The shell handles commands and line editing. File commands use SimorghFS; network commands use the network stack.
+5. The shell handles commands and line editing. File commands go through the VFS (tmpfs, SimorghFS and ext2); network commands use the network stack.
 
-shell (ls, cat, write, ... get ping, get dhcp, ...)
-| |
-SimorghFS (fs.c) network stack (net.c)
-| ARP / IPv4 / ICMP / UDP / DNS / DHCP
-disk driver (disk.c) |
-| RTL8139 driver (rtl8139.c)
-| |
-| PCI (pci.c) + timer (timer.c)
-ATA PIO |
-
+```
+shell (ls, cat, cd, ... get ping, get dhcp, ...)
+   |                                    |
+VFS (vfs.c)                       network stack (net.c)
+ |- tmpfs on /                    ARP / IPv4 / ICMP / UDP / DNS / DHCP
+ |- SimorghFS (fs.c) on /sfs            |
+ |- ext2 (lwext4) on /home        RTL8139 driver (rtl8139.c)
+   |                                    |
+disk driver (disk.c, ATA PIO)     PCI (pci.c) + timer (timer.c)
+```
 
 This is a deliberately small design. It is not yet a general-purpose operating system.
 
-## Current capabilities
-
-- BIOS boot into 32-bit protected mode.
-- VGA text output and scrollback.
-- Keyboard input, line editing, command history, and filename completion.
-- An interactive shell with `help`, `info`, `ls`, `cat`, `write`, `mkdir`, `cd`, `pwd`, `mv`, `cp`, `rm`, and more.
-- A persistent filesystem with files and directories (SimorghFS v3).
-- Networking over an RTL8139 network card:
-  - ping an IP address or a website name (`get ping google.com`),
-  - look up the IP address of a website (`get ip <name>`),
-  - get an address, gateway and DNS server from the network with DHCP.
-- Build-time checks for boot-sector size, boot signature, and kernel size.
-
-## Shell commands (new in 0.5.x)
+## Shell commands
 
 | Command | What it does |
 |---|---|
@@ -73,6 +115,8 @@ This is a deliberately small design. It is not yet a general-purpose operating s
 | `net` | Shows network card information |
 | `nettest` | Sends an ARP request to the QEMU gateway to test the card |
 | `fstest` | Runs the filesystem self-test, including simulated power loss |
+
+File and user commands include `ls`, `cat`, `write`, `mkdir`, `cd`, `pwd`, `mv`, `cp`, `rm`, `useradd`, `passadd`, `login`, `su` and `sudo`. Type `help` for the full list.
 
 ## SimorghFS v3: crash-resistant by design
 
@@ -99,36 +143,7 @@ The network stack is small and polling-based (no network interrupts). It targets
 
 At boot, Simorgh asks for an address with DHCP and replaces these defaults with what the network provides. `make run` starts QEMU with an emulated RTL8139 card.
 
-Try it:
-
-get config
-get ping 10.0.2.2
-get ping google.com
-get ip wikipedia.org
-
-
 Supported: IPv4, ARP, ICMP echo, UDP, DNS (A records), DHCP (no lease renewal). Not supported yet: TCP, IPv6, Wi-Fi, and network cards other than the RTL8139.
-
-## Build and run
-
-You need an `i686-elf` cross-toolchain, NASM, GNU Make, `objcopy`, QEMU (`qemu-system-x86_64`) and, for the second disk, `mkfs.ext2`.
-
-```sh
-make
-make run
-```
-
-`make` produces `os-image.bin`. A rebuild only rewrites the boot sector and kernel, so users and files are kept; `make fresh` starts from an empty disk.
-
-To keep files in `/home`, create an ext2 disk once and start with it:
-
-```sh
-dd if=/dev/zero of=ext2.img bs=1M count=64
-mkfs.ext2 -b 1024 ext2.img
-make run2
-```
-
-The bootloader can load at most 640 kernel sectors (320 KiB). The build check rejects a larger kernel.
 
 To test the "no internet" behavior, run QEMU with a restricted network:
 
@@ -158,7 +173,6 @@ qemu-system-x86_64 -drive file=os-image.bin,format=raw -netdev user,id=n0,restri
 ## Limitations
 
 - This is an early experimental system. Test it in QEMU; do not assume it is ready for everyday use or real hardware.
-- `ls`, `cat` and `write` still use SimorghFS; use `vls`, `vcat` and `vwrite` for `/home` and other VFS paths.
 - The network driver supports only the RTL8139, which is rare on real PCs. Most laptops need a different driver, and Wi-Fi is out of reach for now.
 - DHCP leases are not renewed, and DNS results are not cached.
 - SimorghFS has a small, fixed number of entries (12) and a fixed per-file size limit (8 KiB).
@@ -166,12 +180,18 @@ qemu-system-x86_64 -drive file=os-image.bin,format=raw -netdev user,id=n0,restri
 
 ## Roadmap
 
-- Move the shell's file commands to the VFS.
-- Drivers for real network cards.
-- TCP and a simple HTTP client.
-- DHCP lease renewal and a DNS cache.
-- A graphical interface.
+- [x] Users, permissions and `sudo`
+- [x] ext2 on `/home`
+- [x] Shell file commands on the VFS, with a current directory
+- [ ] Drivers for real network cards
+- [ ] TCP and a simple HTTP client
+- [ ] DHCP lease renewal and a DNS cache
+- [ ] A graphical interface
+
+## License
+
+Simorgh's own code is licensed under **GPL-2.0-or-later** (see [LICENSE](LICENSE)). The vendored `lwext4/` library keeps its own license.
 
 ## Author
 
-Created by Mambo.
+Created by **Mambo**.
