@@ -18,7 +18,7 @@
 
 void kernel_main(void) {
     clear_screen();
-    print("Welcome to the Simorgh 0.6.1!\n");
+    print("Simorgh 0.6.1\n\n");
 
     gdt_init();
     keyboard_init();
@@ -28,10 +28,10 @@ void kernel_main(void) {
     pmm_init();
 
     if (heap_init() == 0) {
-        print("Heap: 16 MB ready\n");
+        print("[ OK ] Heap     16 MB\n");
         proc_init();
         if (vfs_init() == 0) {
-            print("VFS: tmpfs mounted on /\n");
+            print("[ OK ] VFS      tmpfs on /\n");
         }
     }
 
@@ -39,10 +39,10 @@ void kernel_main(void) {
     rtc_init();
     pci_scan();
     if (rtl8139_init() == 0) {
-        print("Network: RTL8139 ready\n");
+        print("[ OK ] Network  RTL8139\n");
         net_init();
     } else {
-        print("Network: no card found\n");
+        print("[WARN] Network  no card found\n");
     }
 
     users_init();

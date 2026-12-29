@@ -51,14 +51,13 @@ void pmm_init(void) {
     }
 
     if (free_count == 0) {                                       /* no BIOS map: assume 64 MiB */
-        print("Memory: no BIOS memory map, assuming 64 MB\n");
+        print("[WARN] Memory   no BIOS map, assuming 64 MB\n");
         add_range(PMM_BASE, 64u * 1024 * 1024);
     }
 
-    print("Memory: ");
+    print("[ OK ] Memory   ");
     print_dec(free_count * (PAGE_SIZE / 1024) / 1024);
-    print(" MB free for programs");
-    if (count) { print(" (BIOS map, "); print_dec(count); print(" entries)"); }
+    print(" MB free");
     print("\n");
 }
 

@@ -24,6 +24,10 @@ static inline unsigned char inb(unsigned short port) {
     asm volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
 }
+static inline void outw(unsigned short port, unsigned short val) {
+    asm volatile ("outw %0, %1" : : "a"(val), "Nd"(port));
+}
+
 
 static int str_eq(const char *a, const char *b) {
     int i = 0;
@@ -602,6 +606,17 @@ static void do_reboot(void) {
     }
 }
 
+static void do_poweroff(void) {
+    asm volatile ("cli");
+    outw(0x604, 0x2000);      /* QEMU (new) / q35 */
+    outw(0xB004, 0x2000);     /* QEMU (old) / Bochs */
+    outw(0x4004, 0x3400);     /* VirtualBox */
+    print("It is now safe to turn off the computer.\n");
+    while (1) {
+        asm volatile ("hlt");
+    }
+}
+
 static void print_fs_error(int code) {
     if (code == FS_ERR_EXISTS) { print("Error: file already exists.\n"); return; }
     if (code == FS_ERR_NOFILE) { print("Error: file not found.\n"); return; }
@@ -685,8 +700,8 @@ set_session("admin");
         session_uid = 65534; current->uid = current->gid = 65534;
         print("\nSimorgh. Log in as 'admin' or as one of the users.\n");
     } else {
-        print("\nSimorgh live session (you are 'admin'). Type 'help' for a list of commands.\n");
-        print("Note: admin has no password, so anyone at this keyboard is admin. Set one: passadd admin\n");
+        print("\nLive session: you are 'admin'. Type 'help' for commands.\n");
+        print("Note: admin has no password. Set one: passadd admin\n");
     }
     if (locked) {
     } else if (users_count() == 0) {
@@ -1603,6 +1618,12 @@ if (str_eq(line, "cat") || str_eq(line, "write") || str_eq(line, "rm") ||
     if (str_eq(line, "reboot")) {
         print("Rebooting...\n");
         do_reboot();
+        return;
+    }
+
+    if (str_eq(line, "poweroff")) {
+        print("Powering off...\n");
+        do_poweroff();
         return;
     }
 

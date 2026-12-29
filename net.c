@@ -728,21 +728,20 @@ static void print_config(void) {
 void net_init(void) {
     if (!rtl8139_present()) return;
     if (!rtl8139_link_up()) {
-        print("Network: cable is unplugged\n");
+        print("[WARN] Network  cable is unplugged\n");
         return;
     }
 
-    print("DHCP: asking the network for an address...\n");
     if (dhcp_acquire(2, 2000) == 0) {
-        print("DHCP: got ");
+        print("[ OK ] DHCP     ");
         print_ip(my_ip);
-        print(" (gateway ");
+        print("  gw ");
         if (ip_is_zero(gw_ip)) print("none"); else print_ip(gw_ip);
-        print(", DNS ");
+        print("  dns ");
         if (ip_is_zero(dns_ip)) print("none"); else print_ip(dns_ip);
-        print(")\n");
+        print("\n");
     } else {
-        print("DHCP: no answer. Using default settings: ");
+        print("[WARN] DHCP     no answer, using default: ");
         print_ip(my_ip);
         print("\n");
     }

@@ -229,15 +229,15 @@ static const fs_type_t ext2_type = {
 int ext2vfs_init(void) {
     vfs_register_fs(&ext2_type);
     if (!ext2_available()) {
-        print("ext2: no second disk, /home lives in RAM and is lost at reboot\n");
+        print("[WARN] ext2     no second disk, /home is in RAM (lost at reboot)\n");
         return -ENODEV;
     }
     int r = vfs_mount("/home", "ext2");
     if (r < 0) {
-        print("ext2: the second disk could not be mounted (is it an ext2 disk?), /home stays in RAM\n");
+        print("[WARN] ext2     second disk is not ext2, /home stays in RAM\n");
         return r;
     }
-    print("ext2: second disk mounted on /home, files there are kept across reboots\n");
+    print("[ OK ] ext2     second disk on /home, files are kept\n");
     return 0;
 }
 
